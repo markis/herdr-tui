@@ -199,6 +199,7 @@ These cannot match today's behavior without changing core. All rows were accepte
 | Programs see `TERM_PROGRAM=herdr`. | Core 0.1.23 sets `TERM_PROGRAM=ghostty` and ignores the value passed in `env` (observed in the spike). | Accepted 2026-12-11. |
 | A program's first output always reaches the pane. | herdr attaches about 100 ms after core starts the program. Text printed before that is recovered from core's screen and history, but side effects (bell, clipboard writes, title changes) emitted by a program that exits at once can be lost. | Known gap; needs an atomic run-and-attach in core to close. |
 | Saved pane history is replayed into a restored pane (`experimental.pane_history`). | Core's first paint resets the screen, wiping seeded history. | Replaced by re-adoption (history comes from core) and, after a reboot, core's `restore_screen`. |
+| A pane whose program is killed by a signal closes (or respawns a shell, per herdr's own rule). | With `keep`, core treats death by signal as loss: the pane stays and gets a fresh login shell from core (`$SHELL -l`, not herdr's `terminal.default_shell`). | Undecided. Alternative: no `keep` for panes started with an explicit command. |
 | Draft protection does not exist. | `terminal.send` waits on a human draft. | herdr does not use `terminal.send`, so no change. `hc send` from an agent into a herdr pane keeps core's behavior. |
 
 ## 10. Risks and open design work
@@ -232,8 +233,11 @@ Still open, hardest first:
      - Self-update disabled (section 8).
      - Test runner `scripts/test-core-backend.sh` with an isolated core per test server and cleanup afterwards.
      - Programs that exit immediately still produce a pane with their output and an exit.
-   - Suites: default backend 3,964 of 3,964. Core backend: the last full run was 3,962 of 3,978, before the fake-agent test fix; those two tests now pass on core too, which leaves 14 failures: 12 live-handoff tests (to delete), `restore_seeds_saved_pane_history_into_runtime` and `spawned_pty_reader_aggregates_terminal_bells` (both in section 9). Full core runs can show extra timeouts when the machine is busy.
-   - Next: start terminals with `keep` and handle `lost` / `restarted`; a config switch and session mapping so the backend can be used daily; then delete the PTY and handoff layers.
+     - Kept terminals: panes start with `keep`. When a program is lost (holder killed, program killed by a signal, core stopped and started) the pane stays, input is refused until core provides a new shell, then herdr reattaches, refreshes the pid and types the agent's resume command once. After a restart of both herdr and core, a re-adopted pane is resumed only if its pid differs from the one saved.
+     - `[core] enabled` in config.toml (default false). `HERDR_CORE_BACKEND=1` or `0` overrides it. A herdr session uses the hc session of the same name; debug builds append `-dev`. If hc is missing or lacks `framed`, `attach`, `events` or `automatic_input`, the server starts on the PTY backend with a startup warning. `herdr status server` shows the active backend, hc version and session.
+   - Suites on the merged branch: default backend 4,010 of 4,010. Core backend 3,996 of 4,010: 12 live-handoff tests (to delete), `restore_seeds_saved_pane_history_into_runtime` and one of two timing-sensitive tests per run (`spawned_pty_reader_aggregates_terminal_bells`, section 9, fails when run alone; `shell_command_invocation_executes_endpoint_owned_definition` passes alone and failed once under a full parallel run).
+   - Not yet checked by hand: re-adoption, loss and resume through the TUI; a release build against the real `default` hc session; `herdr --session work`.
+   - Next: delete the PTY and handoff layers once the core backend has been used daily; the "Unassigned" group; the remote transport spike.
 2. **Daemon parity.** Detection, agents, socket API and CLI, events, notifications, session restore with agent resume. Exit: herdr's API and detection test suites pass against the core backend.
 3. **Plugins, worktrees, popups, Kitty graphics, multi-client.**
 4. **Remote.** Saved machines, `--remote`, `--machine`.
