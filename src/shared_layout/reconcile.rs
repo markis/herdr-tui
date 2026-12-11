@@ -11,7 +11,7 @@ use ratatui::layout::Direction;
 use tokio::sync::{mpsc, Notify};
 
 use super::doc::{LeafKind, SpaceView, TabView, Tree};
-use super::{MirrorPane, MirrorSpace, MirrorTab};
+use super::{MirrorPane, MirrorSpace, MirrorTab, Reservations};
 use crate::app::AppState;
 use crate::events::AppEvent;
 use crate::layout::{Node, PaneId, TileLayout};
@@ -55,9 +55,9 @@ fn folder_path(folder: &str) -> PathBuf {
     }
 }
 
-fn new_workspace(key: &str, cwd: PathBuf) -> Workspace {
+fn new_workspace(key: &str, cwd: PathBuf, id: Option<String>) -> Workspace {
     Workspace {
-        id: crate::workspace::generate_workspace_id(),
+        id: id.unwrap_or_else(crate::workspace::generate_workspace_id),
         custom_name: None,
         cached_identity_cwd: cwd.clone(),
         cached_auto_label: crate::workspace::fallback_label_from_cwd(&cwd),
@@ -102,6 +102,7 @@ fn new_tab(key: &str, hooks: &MirrorHooks) -> (Tab, MirrorTab) {
     let mirror = MirrorTab {
         key: key.to_owned(),
         panes: Vec::new(),
+        root: None,
     };
     (tab, mirror)
 }
@@ -114,6 +115,7 @@ fn to_node(tree: &Tree, ids: &HashMap<String, PaneId>) -> Option<Node> {
             ratio,
             first,
             second,
+            ..
         } => Node::Split {
             direction: if *horizontal {
                 Direction::Horizontal
@@ -145,6 +147,9 @@ impl Removed {
 
 struct TabSync<'a> {
     terminals: &'a mut HashMap<TerminalId, TerminalState>,
+    reserved: &'a Reservations,
+    /// Panes taken out of their old place to be put back under a reserved node.
+    taken: &'a mut HashMap<PaneId, PaneState>,
     cwd: &'a PathBuf,
     needs_attach: &'a dyn Fn(&TerminalId) -> bool,
     attach: &'a mut Vec<AttachRequest>,
@@ -189,7 +194,7 @@ impl TabSync<'_> {
                     }
                     (pane_id, terminal_id)
                 }
-                None => self.add_pane(tab, &leaf.kind),
+                None => self.add_pane(tab, &leaf.key, &leaf.kind),
             };
             if let Some(terminal) = self.terminals.get_mut(&terminal_id) {
                 terminal.manual_label = leaf
@@ -227,10 +232,21 @@ impl TabSync<'_> {
         }
         tab.zoomed &= tab.panes.len() > 1;
         mirror.panes = panes;
+        mirror.root = Some(view.root.clone());
     }
 
-    fn add_pane(&mut self, tab: &mut Tab, kind: &LeafKind) -> (PaneId, TerminalId) {
-        let pane_id = PaneId::alloc();
+    fn add_pane(&mut self, tab: &mut Tab, key: &str, kind: &LeafKind) -> (PaneId, TerminalId) {
+        let reserved = self.reserved.panes.get(key);
+        if let Some(pane) = reserved
+            .and_then(|reserved| self.taken.remove(&reserved.pane_id))
+            .filter(|pane| self.terminals.contains_key(&pane.attached_terminal_id))
+        {
+            let pane_id = reserved.map_or_else(PaneId::alloc, |reserved| reserved.pane_id);
+            let terminal_id = pane.attached_terminal_id.clone();
+            tab.panes.insert(pane_id, pane);
+            return (pane_id, terminal_id);
+        }
+        let pane_id = reserved.map_or_else(PaneId::alloc, |reserved| reserved.pane_id);
         let terminal_id = TerminalId::alloc();
         let mut terminal = TerminalState::new(terminal_id.clone(), self.cwd.clone());
         terminal.restore_error = kind.placeholder_text();
@@ -267,8 +283,11 @@ impl AppState {
         spaces: &[SpaceView],
         hooks: &MirrorHooks,
         needs_attach: &dyn Fn(&TerminalId) -> bool,
+        reserved: &Reservations,
     ) -> ReconcileOutcome {
         let mut outcome = ReconcileOutcome::default();
+        let mut taken = self.take_reserved_panes(reserved);
+        let kept: Vec<PaneId> = taken.keys().copied().collect();
         let positions: HashMap<&str, usize> = spaces
             .iter()
             .enumerate()
@@ -300,7 +319,11 @@ impl AppState {
                     .is_some_and(|mirror| mirror.key == space.key)
             });
             let ws_idx = existing.unwrap_or_else(|| {
-                let ws = new_workspace(&space.key, folder_path(&space.folder));
+                let ws = new_workspace(
+                    &space.key,
+                    folder_path(&space.folder),
+                    reserved.spaces.get(&space.key).cloned(),
+                );
                 outcome.created.push(ws.id.clone());
                 self.workspaces.push(ws);
                 self.workspaces.len() - 1
@@ -312,7 +335,16 @@ impl AppState {
                 needs_attach,
                 &mut outcome.attach,
                 &mut removed,
+                reserved,
+                &mut taken,
             );
+        }
+        // A pane that moved keeps its id; only its old place was removed.
+        removed
+            .panes
+            .retain(|pane_id| !kept.contains(pane_id) || taken.contains_key(pane_id));
+        for (_, pane) in taken {
+            removed.terminals.push(pane.attached_terminal_id);
         }
 
         self.pane_id_aliases
@@ -339,6 +371,8 @@ impl AppState {
         needs_attach: &dyn Fn(&TerminalId) -> bool,
         attach: &mut Vec<AttachRequest>,
         removed: &mut Removed,
+        reserved: &Reservations,
+        taken: &mut HashMap<PaneId, PaneState>,
     ) {
         let terminals = &mut self.terminals;
         let ws = &mut self.workspaces[ws_idx];
@@ -363,18 +397,26 @@ impl AppState {
             .collect();
         let mut sync = TabSync {
             terminals,
+            reserved,
+            taken,
             cwd: &cwd,
             needs_attach,
             attach,
             removed,
         };
-        for (index, view) in space.tabs.iter().enumerate() {
-            let (mut tab, mut mirror_tab) = old
-                .remove(&view.key)
-                .unwrap_or_else(|| new_tab(&view.key, hooks));
+        for view in &space.tabs {
+            let (mut tab, mut mirror_tab) = old.remove(&view.key).unwrap_or_else(|| {
+                let (mut tab, mirror_tab) = new_tab(&view.key, hooks);
+                // Tab numbers stay with their tab, as for native tabs, so public tab ids hold.
+                tab.number = reserved.tabs.get(&view.key).copied().unwrap_or_else(|| {
+                    let number = ws.next_public_tab_number;
+                    ws.next_public_tab_number += 1;
+                    number
+                });
+                (tab, mirror_tab)
+            });
             sync.sync(&mut tab, &mut mirror_tab, view);
             tab.custom_name = (!view.name.is_empty()).then(|| view.name.clone());
-            tab.number = index + 1;
             ws.tabs.push(tab);
             mirror.tabs.push(mirror_tab);
         }
@@ -385,13 +427,25 @@ impl AppState {
             .and_then(|key| mirror.tabs.iter().position(|tab| tab.key == key))
             .unwrap_or(ws.active_tab)
             .min(ws.tabs.len().saturating_sub(1));
-        ws.next_public_tab_number = ws.tabs.len() + 1;
+        ws.next_public_tab_number = ws
+            .tabs
+            .iter()
+            .map(|tab| tab.number + 1)
+            .max()
+            .unwrap_or(1)
+            .max(ws.next_public_tab_number);
         let mut numbers = HashMap::new();
         for pane in mirror.tabs.iter().flat_map(|tab| &tab.panes) {
+            let promised = reserved
+                .panes
+                .get(&pane.key)
+                .filter(|reserved| reserved.pane_id == pane.pane_id)
+                .and_then(|reserved| reserved.number);
             let number = ws
                 .public_pane_numbers
                 .get(&pane.pane_id)
                 .copied()
+                .or(promised)
                 .unwrap_or_else(|| {
                     let number = ws.next_public_pane_number;
                     ws.next_public_pane_number += 1;
@@ -401,6 +455,25 @@ impl AppState {
         }
         ws.public_pane_numbers = numbers;
         ws.mirror = Some(mirror);
+    }
+
+    /// Takes reserved panes that carry their terminal out of their current mirrored tab, so a
+    /// move re-homes them instead of closing and re-attaching them.
+    fn take_reserved_panes(&mut self, reserved: &Reservations) -> HashMap<PaneId, PaneState> {
+        let mut taken = HashMap::new();
+        for pane in reserved.panes.values() {
+            if pane.terminal_id.is_none() {
+                continue;
+            }
+            for ws in self.workspaces.iter_mut().filter(|ws| ws.is_mirrored()) {
+                for tab in &mut ws.tabs {
+                    if let Some(state) = tab.panes.remove(&pane.pane_id) {
+                        taken.insert(pane.pane_id, state);
+                    }
+                }
+            }
+        }
+        taken
     }
 
     /// Native workspaces keep their order; mirrored ones follow in document order.
@@ -471,7 +544,8 @@ mod tests {
 
     fn apply(state: &mut AppState, doc: Value) -> ReconcileOutcome {
         let spaces = SharedLayout::decode(doc, 1).index.unwrap();
-        let outcome = state.reconcile_shared_layout(&spaces, &hooks(), &|_| false);
+        let outcome =
+            state.reconcile_shared_layout(&spaces, &hooks(), &|_| false, &Reservations::default());
         state.assert_invariants_for_test();
         outcome
     }

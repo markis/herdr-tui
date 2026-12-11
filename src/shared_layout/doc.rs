@@ -57,7 +57,17 @@ pub(crate) enum Tree {
         ratio: f32,
         first: Box<Tree>,
         second: Box<Tree>,
+        /// The row or column this split stands for.
+        origin: SplitOrigin,
     },
+}
+
+/// Where a binary split comes from: one row or column and the shown children it divides.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct SplitOrigin {
+    pub container: String,
+    /// Ids of the shown children from the split's first child on, in order.
+    pub children: Vec<String>,
 }
 
 impl Tree {
@@ -322,17 +332,23 @@ fn project_node(node: &Value, path: &str, is_root: bool, keys: &mut UniqueKeys) 
                 .filter(|(_, child)| child.get("hidden").and_then(Value::as_bool) != Some(true))
                 .filter_map(|(index, child)| {
                     let child_path = format!("{path}.{index}");
-                    project_node(child, &child_path, false, keys).map(|tree| (weight(child), tree))
+                    let child_id = child
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    project_node(child, &child_path, false, keys)
+                        .map(|tree| (weight(child), child_id, tree))
                 })
                 .collect::<Vec<_>>();
-            chain(kind == "row", shown)
+            chain(kind == "row", &id, shown)
         }
         _ => leaf(keys, unsupported("unknown node type")),
     }
 }
 
 /// herdr-app's share for a child: its weight; `px` and missing sizes count as 1 here.
-fn weight(node: &Value) -> f32 {
+pub(crate) fn weight(node: &Value) -> f32 {
     let weight = node
         .get("size")
         .and_then(|size| size.get("weight"))
@@ -347,10 +363,18 @@ fn weight(node: &Value) -> f32 {
 }
 
 /// Turns n weighted children into a right-leaning chain: ratio_i = w_i / Σ_{j≥i} w_j.
-pub(crate) fn chain(horizontal: bool, children: Vec<(f32, Tree)>) -> Option<Tree> {
-    let mut children = children.into_iter().rev();
-    let (mut rest_weight, mut tree) = children.next()?;
-    for (weight, first) in children {
+pub(crate) fn chain(
+    horizontal: bool,
+    container: &str,
+    children: Vec<(f32, String, Tree)>,
+) -> Option<Tree> {
+    let ids = children
+        .iter()
+        .map(|(_, id, _)| id.clone())
+        .collect::<Vec<_>>();
+    let mut children = children.into_iter().enumerate().rev();
+    let (_, (mut rest_weight, _, mut tree)) = children.next()?;
+    for (index, (weight, _, first)) in children {
         let total = weight + rest_weight;
         let ratio = if total > 0.0 && total.is_finite() {
             weight / total
@@ -362,6 +386,10 @@ pub(crate) fn chain(horizontal: bool, children: Vec<(f32, Tree)>) -> Option<Tree
             ratio: ratio.clamp(MIN_RATIO, MAX_RATIO),
             first: Box::new(first),
             second: Box::new(tree),
+            origin: SplitOrigin {
+                container: container.to_owned(),
+                children: ids[index..].to_vec(),
+            },
         };
         rest_weight = total;
     }

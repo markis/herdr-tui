@@ -50,7 +50,7 @@
           "key": "core.share_layout",
           "type": "boolean",
           "default": "false",
-          "description": "Show herdr-app's spaces, tabs and panes (the core's herdr-app layout document) as read-only mirrored workspaces. Typing, scrolling, focus and zoom work; splitting, closing, moving, renaming and resizing them is refused. Herdr never kills a mirrored terminal. Only used when core.enabled is on. Applies at server startup and requires a restart."
+          "description": "Share herdr-app's layout (the core's herdr-app document): its spaces, tabs and panes appear as mirrored workspaces, and splitting, closing, renaming, moving and resizing them (and their tabs) writes the document, so herdr-app shows the change. Focus, zoom and the active tab stay per device and are never written. Closing a pane, tab or workspace ends its terminals, whoever started them; server stop ends them too. If the document uses a format herdr does not know, it stays read-only. Only used when core.enabled is on. Applies at server startup and requires a restart."
         }
       ]
     },

@@ -9,6 +9,7 @@ mod panes;
 pub(crate) mod plugins;
 pub(super) mod responses;
 mod session;
+mod shared_layout;
 mod tabs;
 mod workspaces;
 mod worktrees;
@@ -981,8 +982,8 @@ impl App {
         use crate::api::schema::{
             ErrorBody, ErrorResponse, Method, ResponseResult, SuccessResponse,
         };
-        if let Some(message) = self.refuse_mirrored_change(&request.method) {
-            return responses::encode_error(request.id, "mirrored_layout", message);
+        if let Some(response) = self.handle_shared_layout_change(&request.id, &request.method) {
+            return response;
         }
 
         let response = match request.method {

@@ -10,7 +10,7 @@
           "root": {
             "id": "tb1", "type": "row", "future_root_key": 1,
             "titlebar": "none", "traffic_lights": [8.0, 8.0],
-            "options": {"compact": {"label": "Compact", "set": {}}},
+            "options": {"compact": {"kind": "switch", "label": "Compact", "default": false}},
             "gap": 4, "divider": {"width": 1, "color": "border"},
             "theme": "dark", "font_size": 13,
             "children": [
@@ -23,7 +23,7 @@
                              "edge": "top", "align": "end", "peek": 4}],
                "future_node_key": {"x": 1}},
               {"id": "c1", "type": "column", "size": {"weight": 0.5},
-               "corners": {"radius": 6},
+               "corners": {"radii": [6, 6, 6, 6], "outside": "background"},
                "children": [
                  {"id": "p2", "type": "block", "content": {"terminal": "t6", "future": 1},
                   "size": {"px": 240}},

@@ -1433,6 +1433,83 @@ pub(crate) fn doc_get(name: &str) -> io::Result<(Value, u64)> {
     Ok((reply.get("value").cloned().unwrap_or(Value::Null), version))
 }
 
+/// Writes a document if it is still at `version`; a stale write fails with kind `conflict`.
+pub(crate) fn doc_set(name: &str, value: &Value, version: u64) -> io::Result<u64> {
+    let connection = connection()?;
+    let reply = connection.client.call(
+        "doc.set",
+        json!({"name": name, "value": value, "version": version}),
+    )?;
+    reply
+        .get("version")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| io::Error::other("core doc.set returned no version"))
+}
+
+/// The herdr-app labels of a terminal started for a shared pane (`app:src/window.rs:2966-2971`),
+/// so herdr-app adopts it if this server dies before the layout names it.
+pub(crate) struct SharedPlacement<'a> {
+    pub space: &'a str,
+    pub tab: &'a str,
+}
+
+/// Starts a kept terminal for a shared pane without attaching to it; returns its address.
+pub(crate) fn run_shared_terminal(
+    request: RunRequest,
+    rows: u16,
+    cols: u16,
+    placement: SharedPlacement<'_>,
+) -> io::Result<String> {
+    let connection = connection()?;
+    let mut run_params = json!({
+        "argv": request.argv,
+        "env": request.env,
+        "size": {"cols": cols.max(1), "rows": rows.max(1)},
+        "no_parent": true,
+        "no_notify": true,
+        "keep": true,
+        "labels": {
+            SESSION_LABEL: session_label(),
+            TERMINAL_LABEL: new_terminal_key(),
+            "herdr.space": placement.space,
+            "herdr.tab": placement.tab,
+            "herdr.seen": "0",
+        },
+    });
+    if let Some(cwd) = request.cwd {
+        run_params["cwd"] = Value::String(cwd);
+    }
+    let terminal = connection.client.call("terminal.run", run_params)?;
+    terminal
+        .get("address")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| io::Error::other("core terminal.run returned no address"))
+}
+
+/// Ends a terminal and removes its record, waiting for both calls.
+pub(crate) fn kill_terminal(address: &str) -> io::Result<()> {
+    let connection = connection()?;
+    connection.call_terminal("terminal.kill", address);
+    connection.call_terminal("terminal.rm", address);
+    Ok(())
+}
+
+/// Ends a terminal and removes its record on a thread a stopping server waits for.
+pub(crate) fn kill_terminal_later(address: String) {
+    PENDING_KILLS.begin();
+    let spawned = crate::thread_spawn::spawn_named("herdr-core-kill", move || {
+        if let Err(err) = kill_terminal(&address) {
+            warn!(address, %err, "cannot end a shared herdr-core terminal");
+        }
+        PENDING_KILLS.end();
+    });
+    if let Err(err) = spawned {
+        PENDING_KILLS.end();
+        warn!(%err, "cannot end a shared herdr-core terminal");
+    }
+}
+
 /// Whether there is no open core connection, so the next call reconnects.
 pub(crate) fn connection_is_down() -> bool {
     lock(&CONNECTION)

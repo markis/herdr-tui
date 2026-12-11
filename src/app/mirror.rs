@@ -9,6 +9,17 @@ use crate::shared_layout::{doc, AttachRequest, MirrorHooks, SharedLayout};
 impl App {
     pub(crate) fn apply_shared_layout(&mut self, layout: SharedLayout, force: bool) {
         let version = layout.version;
+        // A read from before this server's own write can arrive after it.
+        if !force
+            && self
+                .shared_layout
+                .applied_version
+                .is_some_and(|applied| version < applied)
+        {
+            debug!(version, "skipping an older herdr-app layout");
+            return;
+        }
+        self.track_shared_layout(&layout.raw, version);
         let spaces = match layout.index {
             Ok(spaces) => spaces,
             Err(reason) => {
@@ -36,9 +47,12 @@ impl App {
         let needs_attach = |terminal_id: &crate::terminal::TerminalId| {
             force && runtimes.get(terminal_id).is_none()
         };
-        let outcome = self
-            .state
-            .reconcile_shared_layout(&spaces, &hooks, &needs_attach);
+        let outcome = self.state.reconcile_shared_layout(
+            &spaces,
+            &hooks,
+            &needs_attach,
+            &self.shared_layout.reserved,
+        );
         debug!(
             version,
             spaces = spaces.len(),
@@ -76,6 +90,28 @@ impl App {
         }
         self.render_dirty.request_generic();
         self.render_notify.notify_one();
+    }
+
+    /// Records the document the model now shows and whether it may be edited.
+    fn track_shared_layout(&mut self, raw: &serde_json::Value, version: u64) {
+        self.shared_layout.applied_version = Some(version);
+        self.shared_layout.applied = Some(raw.clone());
+        let read_only = crate::shared_layout::validate::validate(raw).err();
+        if read_only.is_some() && read_only != self.shared_layout.read_only {
+            if let Some(reason) = &read_only {
+                warn!(version, reason, "herdr-app's layout is read-only");
+                if self.shared_layout.backend.is_some() {
+                    self.state.toast = Some(super::state::ToastNotification {
+                        kind: super::ToastKind::NeedsAttention,
+                        title: crate::shared_layout::READ_ONLY_TITLE.to_owned(),
+                        context: format!("herdr leaves it as it is: {reason}"),
+                        position: None,
+                        target: None,
+                    });
+                }
+            }
+        }
+        self.shared_layout.read_only = read_only;
     }
 
     #[cfg(unix)]
@@ -171,9 +207,9 @@ impl App {
 }
 
 /// Where an API method would change a workspace's structure, and how to name that change.
-struct StructuralTarget {
-    workspaces: Vec<usize>,
-    action: &'static str,
+pub(crate) struct StructuralTarget {
+    pub(crate) workspaces: Vec<usize>,
+    pub(crate) action: &'static str,
 }
 
 impl App {
@@ -191,7 +227,10 @@ impl App {
         }
     }
 
-    fn structural_target(&self, method: &crate::api::schema::Method) -> Option<StructuralTarget> {
+    pub(crate) fn structural_target(
+        &self,
+        method: &crate::api::schema::Method,
+    ) -> Option<StructuralTarget> {
         use crate::api::schema::{Method, PaneMoveDestination, PluginPanePlacement};
         let one = |ws_idx: Option<usize>, action| {
             Some(StructuralTarget {

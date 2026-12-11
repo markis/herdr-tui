@@ -1,5 +1,5 @@
-//! herdr-app's layout document is shown read-only: this test plays herdr-app, starting
-//! terminals with hc and writing the `herdr-app` document itself.
+//! herdr-app's layout document is shared: these tests play herdr-app, starting terminals with
+//! hc and writing the `herdr-app` document themselves, and check what the TUI writes back.
 //! The core tests need herdr-core and run only with `HERDR_CORE_BACKEND=1`.
 #![cfg(unix)]
 
@@ -65,8 +65,13 @@ impl Base {
     }
 
     fn start_server(&self) -> Server {
+        self.start_server_with(&[])
+    }
+
+    fn start_server_with(&self, env: &[(&str, &str)]) -> Server {
         let child = Command::new(env!("CARGO_BIN_EXE_herdr"))
             .arg("server")
+            .envs(env.iter().copied())
             .env("XDG_CONFIG_HOME", &self.config_home)
             .env("XDG_RUNTIME_DIR", &self.runtime_dir)
             .env("HERDR_SOCKET_PATH", &self.socket)
@@ -155,6 +160,21 @@ impl Base {
                    "no_notify": true}),
         );
         terminal["address"].as_str().unwrap().to_owned()
+    }
+
+    fn doc(&self) -> (Value, u64) {
+        let doc = self.core("doc.get", json!({"name": DOC}));
+        (doc["value"].clone(), doc["version"].as_u64().unwrap())
+    }
+
+    fn terminal_labels(&self, address: &str) -> Value {
+        self.core("terminal.list", json!({"all": true}))["terminals"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|terminal| terminal["address"].as_str() == Some(address))
+            .map(|terminal| terminal["labels"].clone())
+            .unwrap_or(Value::Null)
     }
 
     fn doc_version(&self) -> u64 {
@@ -289,7 +309,7 @@ fn error_code(response: &Value) -> Option<&str> {
 }
 
 #[test]
-fn herdr_app_layout_is_mirrored_read_only_and_survives_server_stop() {
+fn herdr_app_layout_is_mirrored_and_server_stop_ends_its_terminals() {
     if !core_backend_enabled() {
         return;
     }
@@ -360,38 +380,42 @@ fn herdr_app_layout_is_mirrored_read_only_and_survives_server_stop() {
     let tabs = base.api("tab.list", json!({"workspace_id": workspace_id}))["tabs"].clone();
     assert_eq!(tabs[0]["label"], "logs");
 
-    // Structural changes are refused and never reach the document.
+    // Focus, zoom, typing and scrolling are per device: they never write.
     let first = base.pane_labelled("renamed").unwrap();
-    let refused = [
-        base.api_response(
-            "pane.split",
-            json!({"target_pane_id": first, "direction": "right"}),
-        ),
-        base.api_response("pane.close", json!({"pane_id": first})),
-        base.api_response("tab.create", json!({"workspace_id": workspace_id})),
-        base.api_response("workspace.close", json!({"workspace_id": workspace_id})),
-        base.api_response(
-            "workspace.rename",
-            json!({"workspace_id": workspace_id, "label": "nope"}),
-        ),
-    ];
-    for response in &refused {
-        assert_eq!(error_code(response), Some("mirrored_layout"), "{response}");
-    }
+    let second = base.pane_labelled("second").unwrap();
+    base.api("pane.focus", json!({"pane_id": second}));
+    base.api("pane.zoom", json!({"pane_id": first, "mode": "on"}));
+    base.api("pane.zoom", json!({"pane_id": first, "mode": "off"}));
+    base.api(
+        "pane.send_text",
+        json!({"pane_id": first, "text": "true\r"}),
+    );
+    base.api(
+        "pane.scroll",
+        json!({"pane_id": first, "offset_from_bottom": 2}),
+    );
+    // A change herdr does not make in a shared layout is refused and writes nothing.
+    let refused = base.api_response(
+        "layout.apply",
+        json!({"tab_id": tabs[0]["tab_id"], "root": {"type": "pane"}}),
+    );
+    assert!(refused.get("error").is_some(), "{refused}");
     assert_eq!(base.mirrored_panes().len(), 3);
     assert_eq!(
         base.doc_version(),
         version,
-        "a refused change writes nothing"
+        "nothing above writes the document"
     );
 
-    // A stopping server detaches: herdr-app's terminals and document stay as they were.
+    // Stopping the server ends the shared terminals as it ends native panes; the server
+    // leaves the document as it is (herdr-app prunes the dead panes itself).
     base.api("server.stop", json!({}));
     server.wait_for_exit();
-    assert!(base.terminal_live(&one), "{one} survives server stop");
-    assert!(base.terminal_live(&two), "{two} survives server stop");
+    wait_for(
+        || (!base.terminal_live(&one) && !base.terminal_live(&two)).then_some(()),
+        "server stop to end the shared terminals",
+    );
     assert_eq!(base.doc_version(), version);
-    assert!(base.terminal_text(&one).contains("typed-42"));
 }
 
 #[test]
@@ -419,9 +443,9 @@ fn a_space_removed_from_the_document_detaches_its_terminals() {
     base.api("server.stop", json!({}));
 }
 
-/// The mirror only reads: no production source calls the core's document write method.
+/// One production source calls the core's document write method: the shared layout's writer.
 #[test]
-fn production_code_never_writes_a_core_document() {
+fn only_the_layout_writer_writes_a_core_document() {
     fn sources(dir: &Path, found: &mut Vec<PathBuf>) {
         for entry in fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
@@ -433,15 +457,305 @@ fn production_code_never_writes_a_core_document() {
         }
     }
     let mut found = Vec::new();
-    sources(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
-        &mut found,
-    );
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    sources(&src, &mut found);
     assert!(found.len() > 100, "found {} sources", found.len());
     let method = ["doc", "set"].join(".");
     let writers = found
         .iter()
         .filter(|path| fs::read_to_string(path).unwrap().contains(&method))
         .collect::<Vec<_>>();
-    assert!(writers.is_empty(), "{method} appears in {writers:?}");
+    assert_eq!(
+        writers,
+        vec![&src.join("core_backend.rs")],
+        "{method} appears in {writers:?}"
+    );
+}
+
+fn block_by_address<'a>(node: &'a Value, address: &str) -> Option<&'a Value> {
+    if node["content"]["terminal"].as_str() == Some(address) {
+        return Some(node);
+    }
+    node["children"]
+        .as_array()?
+        .iter()
+        .find_map(|child| block_by_address(child, address))
+}
+
+fn blocks(node: &Value, out: &mut Vec<Value>) {
+    if node["type"] == "block" {
+        out.push(node.clone());
+    }
+    for child in node["children"].as_array().into_iter().flatten() {
+        blocks(child, out);
+    }
+}
+
+fn tab_blocks(doc: &Value, tab: usize) -> Vec<Value> {
+    let mut out = Vec::new();
+    blocks(&doc["spaces"][0]["tabs"][tab]["root"], &mut out);
+    out
+}
+
+fn by_id<'a>(node: &'a Value, id: &str) -> Option<&'a Value> {
+    if node["id"].as_str() == Some(id) {
+        return Some(node);
+    }
+    node["children"]
+        .as_array()?
+        .iter()
+        .find_map(|child| by_id(child, id))
+}
+
+#[test]
+fn tui_edits_land_in_the_document_with_live_labelled_terminals() {
+    if !core_backend_enabled() {
+        return;
+    }
+    let base = Base::new();
+    let _server = base.start_server();
+    let one = base.run_terminal();
+    let two = base.run_terminal();
+    base.write_layout(layout("edit-space", "main", (&one, "first"), &two));
+    wait_for(
+        || (base.mirrored_panes().len() == 3).then_some(()),
+        "three panes",
+    );
+    let first = base.pane_labelled("first").unwrap();
+
+    // A split runs its terminal with herdr-app's labels, then adds its block.
+    let split = base.api(
+        "pane.split",
+        json!({"target_pane_id": first, "direction": "down"}),
+    );
+    assert!(split["pane"]["pane_id"].is_string(), "{split}");
+    let (doc, _) = base.doc();
+    let blocks = tab_blocks(&doc, 0);
+    assert_eq!(blocks.len(), 4, "{doc:#}");
+    let new = blocks
+        .iter()
+        .find(|block| {
+            let address = block["content"]["terminal"].as_str().unwrap_or_default();
+            !address.is_empty() && address != one && address != two
+        })
+        .cloned()
+        .unwrap_or_else(|| panic!("a new terminal block: {doc:#}"));
+    let address = new["content"]["terminal"].as_str().unwrap().to_owned();
+    assert!(base.terminal_live(&address), "{address} runs");
+    let labels = base.terminal_labels(&address);
+    assert_eq!(labels["herdr.space"], "s-test", "{labels}");
+    assert_eq!(labels["herdr.tab"], "tb-test", "{labels}");
+    assert_eq!(labels["herdr.seen"], "0", "{labels}");
+    assert!(labels["herdr.session"].is_string() && labels["herdr.terminal"].is_string());
+    let wrapper = &doc["spaces"][0]["tabs"][0]["root"]["children"][0];
+    assert_eq!(wrapper["type"], "column", "{doc:#}");
+    assert_eq!(
+        wrapper["size"],
+        json!({"weight": 0.6}),
+        "the wrapper takes the slot size"
+    );
+    assert_eq!(doc["spaces"][0]["color"], "teal", "unknown keys survive");
+    wait_for(
+        || (base.mirrored_panes().len() == 4).then_some(()),
+        "four panes",
+    );
+
+    // Rename and resize land.
+    base.api("pane.rename", json!({"pane_id": first, "label": "web"}));
+    let (doc, _) = base.doc();
+    assert_eq!(
+        block_by_address(&doc["spaces"][0]["tabs"][0]["root"], &one).unwrap()["title"],
+        "web"
+    );
+    let workspace = base.mirrored_workspace("edit-space").unwrap()["workspace_id"].clone();
+    let tab = base.api("tab.list", json!({"workspace_id": workspace}))["tabs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tab| tab["label"] == "main")
+        .unwrap()["tab_id"]
+        .clone();
+    let before = base.doc_version();
+    base.api(
+        "layout.set_split_ratio",
+        json!({"tab_id": tab, "path": [], "ratio": 0.3}),
+    );
+    let (doc, version) = wait_for(
+        || {
+            let (doc, version) = base.doc();
+            (version > before).then_some((doc, version))
+        },
+        "the drag's ratio once it rests",
+    );
+    assert_eq!(version, before + 1, "one write per drag");
+    let root = &doc["spaces"][0]["tabs"][0]["root"];
+    let first_weight = root["children"][0]["size"]["weight"].as_f64().unwrap();
+    let second_weight = root["children"][1]["size"]["weight"].as_f64().unwrap();
+    assert!((first_weight - 0.3).abs() < 1e-4, "{first_weight}");
+    assert!((second_weight - 0.7).abs() < 1e-4, "{second_weight}");
+
+    if let Some(dir) = std::env::var_os("HERDR_TEST_DUMP_LAYOUTS") {
+        fs::write(
+            Path::new(&dir).join("integration-split-rename-resize.json"),
+            serde_json::to_vec_pretty(&doc).unwrap(),
+        )
+        .unwrap();
+    }
+
+    // Closing ends the terminal and removes its block.
+    let new_pane = split["pane"]["pane_id"].as_str().unwrap();
+    base.api("pane.close", json!({"pane_id": new_pane}));
+    wait_for(
+        || (!base.terminal_live(&address)).then_some(()),
+        "the closed terminal to end",
+    );
+    let (doc, _) = base.doc();
+    assert!(block_by_address(&doc["spaces"][0]["tabs"][0]["root"], &address).is_none());
+    assert_eq!(tab_blocks(&doc, 0).len(), 3);
+    assert!(base.terminal_live(&one) && base.terminal_live(&two));
+    base.api("server.stop", json!({}));
+}
+
+#[test]
+fn a_foreign_write_between_read_and_write_is_retried_and_both_edits_survive() {
+    if !core_backend_enabled() {
+        return;
+    }
+    let base = Base::new();
+    let _server = base.start_server_with(&[("HERDR_TEST_LAYOUT_WRITE_PAUSE_MS", "1500")]);
+    let one = base.run_terminal();
+    let two = base.run_terminal();
+    base.write_layout(layout("race-space", "main", (&one, "first"), &two));
+    wait_for(|| base.pane_labelled("first"), "the first pane");
+    let first = base.pane_labelled("first").unwrap();
+    let version = base.doc_version();
+
+    std::thread::scope(|scope| {
+        let rename = scope.spawn(|| {
+            base.api("pane.rename", json!({"pane_id": first, "label": "tui"}));
+        });
+        // herdr has read the document and pauses before writing; herdr-app writes now.
+        std::thread::sleep(Duration::from_millis(500));
+        let (mut doc, _) = base.doc();
+        doc["spaces"][0]["name"] = json!("from-app");
+        base.write_layout(doc);
+        rename.join().unwrap();
+    });
+    let (doc, after) = base.doc();
+    assert_eq!(
+        doc["spaces"][0]["name"], "from-app",
+        "the foreign edit survives"
+    );
+    let root = &doc["spaces"][0]["tabs"][0]["root"];
+    assert_eq!(
+        by_id(root, "p-one").unwrap()["title"],
+        "tui",
+        "the TUI's edit landed"
+    );
+    assert_eq!(after, version + 2);
+    base.api("server.stop", json!({}));
+}
+
+#[test]
+fn a_document_with_an_unknown_node_type_refuses_writes() {
+    if !core_backend_enabled() {
+        return;
+    }
+    let base = Base::new();
+    let _server = base.start_server();
+    let one = base.run_terminal();
+    let two = base.run_terminal();
+    let mut value = layout("newer-space", "main", (&one, "first"), &two);
+    value["spaces"][0]["tabs"][0]["root"]["children"][1]["children"][1] =
+        json!({"id": "p-new", "type": "sidebar", "children": []});
+    let version = base.write_layout(value.clone());
+    let first = wait_for(|| base.pane_labelled("first"), "the first pane");
+    for response in [
+        base.api_response("pane.rename", json!({"pane_id": first, "label": "x"})),
+        base.api_response(
+            "pane.split",
+            json!({"target_pane_id": first, "direction": "right"}),
+        ),
+        base.api_response("pane.close", json!({"pane_id": first})),
+    ] {
+        assert_eq!(error_code(&response), Some("mirrored_layout"), "{response}");
+    }
+    assert_eq!(base.doc(), (value, version), "nothing was written");
+    assert!(base.terminal_live(&one), "a refused close ends nothing");
+    base.api("server.stop", json!({}));
+}
+
+/// The value a shell in `address` printed after `NAME=`, from a line that is not the command.
+fn printed(base: &Base, address: &str, name: &str) -> Option<String> {
+    let prefix = format!("{name}=");
+    base.terminal_text(address).lines().find_map(|line| {
+        let value = line.trim().strip_prefix(&prefix)?;
+        (!value.contains('$') && !value.is_empty()).then(|| value.to_owned())
+    })
+}
+
+#[test]
+fn a_tui_made_shared_pane_has_its_herdr_identity_in_the_environment() {
+    if !core_backend_enabled() {
+        return;
+    }
+    let base = Base::new();
+    let _server = base.start_server();
+    let one = base.run_terminal();
+    let two = base.run_terminal();
+    base.write_layout(layout("env-space", "main", (&one, "first"), &two));
+    let first = wait_for(|| base.pane_labelled("first"), "the first pane");
+
+    let split = base.api(
+        "pane.split",
+        json!({"target_pane_id": first, "direction": "right"}),
+    );
+    let pane = &split["pane"];
+    let pane_id = pane["pane_id"].as_str().unwrap().to_owned();
+    let (doc, _) = base.doc();
+    let address = tab_blocks(&doc, 0)
+        .iter()
+        .filter_map(|block| block["content"]["terminal"].as_str().map(str::to_owned))
+        .find(|address| *address != one && *address != two)
+        .unwrap_or_else(|| panic!("a new terminal block: {doc:#}"));
+    wait_for(
+        || (base.mirrored_panes().len() == 4).then_some(()),
+        "four panes",
+    );
+    base.api(
+        "pane.send_text",
+        json!({"pane_id": pane_id, "text": "echo ID=$HERDR_PANE_ID; echo TAB=$HERDR_TAB_ID; \
+               echo WS=$HERDR_WORKSPACE_ID; echo ENV=$HERDR_ENV; \
+               echo SOCK=$HERDR_SOCKET_PATH; echo BIN=$HERDR_BIN_PATH\r"}),
+    );
+    let printed_id = wait_for(|| printed(&base, &address, "ID"), "the pane id echoed");
+    assert_eq!(printed_id, pane_id, "{}", base.terminal_text(&address));
+    let tab = wait_for(|| printed(&base, &address, "TAB"), "the tab id echoed");
+    assert_eq!(tab, pane["tab_id"].as_str().unwrap());
+    let workspace = wait_for(|| printed(&base, &address, "WS"), "the workspace id");
+    assert_eq!(workspace, pane["workspace_id"].as_str().unwrap());
+    wait_for(|| printed(&base, &address, "ENV"), "a non-empty HERDR_ENV");
+    let socket = wait_for(|| printed(&base, &address, "SOCK"), "the socket path");
+    assert_eq!(Path::new(&socket), base.socket.as_path());
+    let bin = wait_for(|| printed(&base, &address, "BIN"), "the herdr binary");
+    assert!(Path::new(&bin).exists(), "{bin}");
+
+    // The id the program sees names its pane for the CLI too.
+    let output = Command::new(env!("CARGO_BIN_EXE_herdr"))
+        .args(["pane", "get", &printed_id])
+        .env("XDG_CONFIG_HOME", &base.config_home)
+        .env("XDG_RUNTIME_DIR", &base.runtime_dir)
+        .env("HERDR_SOCKET_PATH", &base.socket)
+        .env_remove("HERDR_CLIENT_SOCKET_PATH")
+        .env_remove("HERDR_SESSION")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains(&pane_id), "{stdout}");
+    base.api("server.stop", json!({}));
 }

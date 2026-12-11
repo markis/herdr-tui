@@ -2282,6 +2282,20 @@ fn pane_shell_command_builder(shell_config: PaneShellConfig<'_>) -> io::Result<C
     pane_shell_command_builder_for_target(shell_config, ShellLaunchTarget::current())
 }
 
+/// The core `terminal.run` request for a new pane's shell, as a spawned pane would build it.
+#[cfg(unix)]
+pub(crate) fn shell_run_request(
+    cwd: &std::path::Path,
+    shell_config: PaneShellConfig<'_>,
+    launch_env: &PaneLaunchEnv,
+) -> io::Result<crate::core_backend::RunRequest> {
+    let mut cmd = pane_shell_command_builder(shell_config)?;
+    cmd.cwd(crate::platform::normalize_cwd_for_launch(cwd));
+    apply_pane_terminal_env(&mut cmd);
+    apply_pane_launch_env(&mut cmd, launch_env);
+    Ok(crate::core_backend::RunRequest::from_command(&cmd))
+}
+
 /// True when panes launch an interactive PowerShell directly on Windows.
 /// Gates the prompt-based cwd reporting pipeline and the agent-exit shell
 /// respawn recovery.

@@ -313,6 +313,8 @@ impl HeadlessServer {
         };
         info!(%reason, "server shutdown initiated");
         self.shutting_down = true;
+        // Shared panes end with the server as native panes do; the document is left as it is.
+        self.app.kill_shared_layout_terminals();
 
         // Clear client-local host graphics, then send ServerShutdown to all connected clients.
         let shutdown_msg = ServerMessage::ServerShutdown {

@@ -359,7 +359,7 @@ impl App {
         encode_success(id, ResponseResult::Ok {})
     }
 
-    fn workspace_list_info(&self) -> Vec<crate::api::schema::WorkspaceInfo> {
+    pub(super) fn workspace_list_info(&self) -> Vec<crate::api::schema::WorkspaceInfo> {
         self.state
             .workspaces
             .iter()

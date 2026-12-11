@@ -70,6 +70,26 @@ pub(crate) struct OverlayPaneState {
     temp_files: Vec<std::path::PathBuf>,
 }
 
+/// The write side of layout sharing: on with the core backend and `[core] share_layout`.
+fn shared_layout_writes(
+    restore_session: bool,
+    share_layout: bool,
+) -> crate::shared_layout::write::SharedWrites {
+    #[cfg(unix)]
+    let backend: Option<Box<dyn crate::shared_layout::write::SharedBackend>> =
+        (restore_session && share_layout && crate::core_backend::enabled())
+            .then(|| Box::new(crate::shared_layout::write::CoreBackend) as _);
+    #[cfg(not(unix))]
+    let backend = {
+        let _ = (restore_session, share_layout);
+        None
+    };
+    crate::shared_layout::write::SharedWrites {
+        backend,
+        ..Default::default()
+    }
+}
+
 /// Removes finished core records of this session; live terminals no pane took back keep running.
 #[cfg(unix)]
 fn remove_finished_core_records(runtimes: &crate::terminal::TerminalRuntimeRegistry) {
@@ -167,6 +187,8 @@ pub struct App {
     pub(crate) update_manifest_check_enabled: bool,
     pub(crate) loaded_host_cursor: crate::config::HostCursorModeConfig,
     pub(crate) agent_metadata_deadline: Option<Instant>,
+    /// Writes to herdr-app's shared layout document.
+    pub(crate) shared_layout: crate::shared_layout::write::SharedWrites,
     pub(crate) pending_agent_resume_deadline: Option<Instant>,
     pub(crate) pending_host_appearance_deadline: Option<Instant>,
     pane_host_appearance: Option<crate::terminal_theme::HostAppearance>,
@@ -709,6 +731,7 @@ impl App {
             update_manifest_check_enabled: config.update.manifest_check,
             loaded_host_cursor: config.ui.host_cursor,
             agent_metadata_deadline: None,
+            shared_layout: shared_layout_writes(policy.restore_session, config.core.share_layout),
             pending_agent_resume_deadline: None,
             pending_host_appearance_deadline: None,
             pane_host_appearance: None,
