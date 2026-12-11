@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Run the test suite with panes on herdr-core, then stop the cores the tests started.
+# Usage: scripts/test-core-backend.sh [nextest filter args...]
+set -euo pipefail
+
+hc_bin="$(command -v hc)" || {
+  echo "hc is not on PATH" >&2
+  exit 1
+}
+
+# Each isolated test server starts its own core under <XDG_RUNTIME_DIR>/hc-state.
+# Only cores holding files there are ours to stop.
+test_core_pids() {
+  local pid
+  for pid in $(pgrep -f 'hc-launchd|herdr-core hold' || true); do
+    if lsof -p "$pid" 2>/dev/null | grep -q '/hc-state/'; then
+      echo "$pid"
+    fi
+  done
+}
+
+stop_test_cores() {
+  local pids
+  pids="$(test_core_pids)"
+  [ -n "$pids" ] && echo "$pids" | xargs kill 2>/dev/null || true
+  sleep 1
+  # A surviving holder restarts its core, so anything left is ended outright.
+  pids="$(test_core_pids)"
+  [ -n "$pids" ] && echo "$pids" | xargs kill -9 2>/dev/null || true
+  # In-process unit tests share the scratch session in the real state directory.
+  HC_SESSION=herdr-spike "$hc_bin" server stop >/dev/null 2>&1 || true
+}
+trap stop_test_cores EXIT
+
+status=0
+env -u HERDR_SOCKET_PATH -u HERDR_CLIENT_SOCKET_PATH -u HERDR_ENV \
+  -u HERDR_PANE_ID -u HERDR_TAB_ID -u HERDR_WORKSPACE_ID \
+  HERDR_CORE_BACKEND=1 \
+  HERDR_CORE_STATE_FROM_RUNTIME_DIR=1 \
+  HERDR_CORE_BIN="$hc_bin" \
+  cargo nextest run --locked --no-fail-fast \
+  --status-level fail --final-status-level fail \
+  --failure-output final --success-output never "$@" || status=$?
+exit "$status"

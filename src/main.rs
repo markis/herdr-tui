@@ -21,6 +21,10 @@ mod cli;
 mod client;
 mod config;
 mod copy_mode;
+#[cfg(unix)]
+mod core_backend;
+#[cfg(unix)]
+mod core_client;
 mod detect;
 mod events;
 use ghostty_vt as ghostty;
