@@ -316,6 +316,7 @@ pub struct Config {
     pub terminal: TerminalConfig,
     pub session: SessionConfig,
     pub server: ServerConfig,
+    pub core: CoreConfig,
     pub update: UpdateConfig,
     pub keys: KeysConfig,
     pub ui: UiConfig,
@@ -1046,6 +1047,14 @@ pub struct ServerConfig {
     pub headless_cols: u16,
     /// Virtual terminal height used when no client is attached. Default: 40.
     pub headless_rows: u16,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct CoreConfig {
+    /// Run panes in herdr-core (hc) terminals instead of local PTYs. Read at server start;
+    /// `HERDR_CORE_BACKEND=1` or `0` overrides it. Default: false.
+    pub enabled: bool,
 }
 
 #[derive(Debug, Deserialize)]

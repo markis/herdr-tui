@@ -32,6 +32,15 @@ pub fn run_server() -> io::Result<()> {
     }
 
     let loaded_config = config::Config::load();
+    // A fallback from the core backend is reported like a config warning.
+    #[cfg(unix)]
+    let loaded_config = {
+        let mut loaded_config = loaded_config;
+        loaded_config.diagnostics.extend(crate::core_backend::start(
+            loaded_config.config.core.enabled,
+        ));
+        loaded_config
+    };
     #[cfg(windows)]
     if loaded_config.config.server.allow_unelevated_clients {
         crate::platform::allow_unelevated_clients();
@@ -139,7 +148,10 @@ fn take_startup_cwd() -> Option<PathBuf> {
 
 #[cfg(unix)]
 fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> {
-    let loaded_config = config::Config::load();
+    let mut loaded_config = config::Config::load();
+    loaded_config.diagnostics.extend(crate::core_backend::start(
+        loaded_config.config.core.enabled,
+    ));
     let mut received = crate::server::handoff::receive(socket_path, token)?;
     crate::server::handoff::log_import_result(received.manifest.panes.len());
 

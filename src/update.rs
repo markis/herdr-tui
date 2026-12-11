@@ -3362,6 +3362,7 @@ mod tests {
                 health_check: true,
                 ssh_agent_registration: false,
             }),
+            backend: None,
         };
         let missing_baseline = crate::api::RuntimeStatus {
             capabilities: None,
@@ -3437,6 +3438,7 @@ mod tests {
                     health_check: true,
                     ssh_agent_registration: false,
                 }),
+                backend: None,
             },
         };
 
@@ -3621,6 +3623,7 @@ mod tests {
             version: Some("0.5.5".to_string()),
             protocol: Some(2),
             capabilities: None,
+            backend: None,
         };
         let release = ReleaseInfo {
             version: Version::parse("0.5.6").unwrap(),
@@ -3696,6 +3699,7 @@ mod tests {
                     health_check: true,
                     ssh_agent_registration: false,
                 }),
+                backend: None,
             },
         };
         let decisions = confirm_running_server_update_action(

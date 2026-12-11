@@ -111,10 +111,12 @@ impl ApiClient {
                 version,
                 protocol,
                 capabilities,
+                backend,
             } => Ok(crate::api::RuntimeStatus {
                 version: Some(version),
                 protocol: Some(protocol),
                 capabilities,
+                backend,
             }),
             result => Err(ApiClientError::UnexpectedResult(format!("{result:?}"))),
         }

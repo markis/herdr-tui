@@ -728,6 +728,12 @@ fn success_response_round_trips() {
                 health_check: true,
                 ssh_agent_registration: false,
             }),
+            backend: Some(ServerBackend {
+                kind: "core".into(),
+                core_version: Some("0.1.23".into()),
+                core_session: Some("default".into()),
+                warning: None,
+            }),
         },
     };
 

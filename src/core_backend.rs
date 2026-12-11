@@ -7,13 +7,14 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     io::{self, BufRead, BufReader, Read},
-    path::PathBuf,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
-        mpsc as std_mpsc, Arc, Condvar, Mutex, MutexGuard,
+        mpsc as std_mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -22,8 +23,9 @@ use bytes::Bytes;
 use portable_pty::CommandBuilder;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
+use crate::api::schema::ServerBackend;
 use crate::core_client::{
     error_kind, ClientOptions, CoreClient, CoreNotification, EventHandler, StreamEvent,
     StreamHandle, StreamHandler, CONNECTION_LOST, FEATURE_AUTOMATIC_INPUT,
@@ -38,9 +40,13 @@ pub(crate) const BIN_ENV_VAR: &str = "HERDR_CORE_BIN";
 /// Test support: give each `XDG_RUNTIME_DIR` its own core state, so isolated
 /// test servers do not contend for one session's state directory.
 pub(crate) const ISOLATE_ENV_VAR: &str = "HERDR_CORE_STATE_FROM_RUNTIME_DIR";
-// Never the user's `default` core unless they name it.
-const DEFAULT_SESSION: &str = "herdr-spike";
 const ISOLATED_SESSION: &str = "t";
+/// In-process unit tests use this scratch session unless `HERDR_CORE_SESSION` names another.
+#[cfg(test)]
+const UNIT_TEST_SESSION: &str = "herdr-test";
+const BIN_NAME: &str = "hc";
+const INSTALL_DIR: &str = ".local/bin";
+const REQUIRED_FEATURES: [&str; 4] = ["framed", "attach", "events", FEATURE_AUTOMATIC_INPUT];
 
 // Starting a core on first connect can be slow on a loaded machine.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -58,8 +64,161 @@ const ADOPT_HISTORY_LINES: u64 = 10_000;
 
 type ReadCallback = Box<dyn FnMut(&[u8]) -> PtyReadResult + Send + 'static>;
 
+/// The backend a server chose at start.
+#[derive(Clone, Debug)]
+enum Selection {
+    Pty { warning: Option<String> },
+    Core { target: Target, version: String },
+}
+
+static SELECTION: OnceLock<Selection> = OnceLock::new();
+
+/// Whether panes run on core: the server's choice, or before one the environment alone.
 pub(crate) fn enabled() -> bool {
-    std::env::var_os(BACKEND_ENV_VAR).is_some_and(|value| value == "1")
+    match SELECTION.get() {
+        Some(selection) => matches!(selection, Selection::Core { .. }),
+        None => backend_override(std::env::var_os(BACKEND_ENV_VAR).as_deref()) == Some(true),
+    }
+}
+
+/// `HERDR_CORE_BACKEND=1` or `0` wins over the config; any other value is ignored.
+fn backend_override(value: Option<&OsStr>) -> Option<bool> {
+    match value?.to_str()? {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn backend_requested(env_value: Option<&OsStr>, config_enabled: bool) -> bool {
+    backend_override(env_value).unwrap_or(config_enabled)
+}
+
+/// Chooses the server's backend once, probing hc when core is requested.
+/// Returns a startup warning when core was requested but cannot be used.
+pub(crate) fn start(config_enabled: bool) -> Option<String> {
+    let requested = backend_requested(std::env::var_os(BACKEND_ENV_VAR).as_deref(), config_enabled);
+    let selection = if requested {
+        select_core()
+    } else {
+        Selection::Pty { warning: None }
+    };
+    match &selection {
+        Selection::Core { target, version } => info!(
+            bin = %target.bin.display(),
+            session = target.session,
+            version,
+            "panes run on herdr-core"
+        ),
+        Selection::Pty {
+            warning: Some(warning),
+        } => warn!("{warning}"),
+        Selection::Pty { warning: None } => debug!("panes run on local PTYs"),
+    }
+    let warning = match &selection {
+        Selection::Pty { warning } => warning.clone(),
+        Selection::Core { .. } => None,
+    };
+    if SELECTION.set(selection).is_err() {
+        warn!("herdr-core backend was already chosen; keeping the first choice");
+    }
+    warning
+}
+
+fn select_core() -> Selection {
+    let fallback = |problem: String| Selection::Pty {
+        warning: Some(format!(
+            "{}{problem}; panes use local PTYs",
+            crate::config::CORE_BACKEND_DIAGNOSTIC_PREFIX
+        )),
+    };
+    let target = match Target::from_env() {
+        Ok(target) => target,
+        Err(problem) => return fallback(problem),
+    };
+    let connection = match Connection::open(target.clone()) {
+        Ok(connection) => connection,
+        Err(err) => return fallback(err.to_string()),
+    };
+    let version = connection.client.version().to_owned();
+    let missing = REQUIRED_FEATURES
+        .into_iter()
+        .filter(|feature| !connection.client.has_feature(feature))
+        .collect::<Vec<_>>();
+    if !missing.is_empty() {
+        return fallback(format!(
+            "hc {version} at {} lacks {}",
+            target.bin.display(),
+            missing.join(", ")
+        ));
+    }
+    *lock(&CONNECTION) = Some(connection);
+    Selection::Core { target, version }
+}
+
+/// The warning a server gave at start for falling back to PTYs.
+pub(crate) fn startup_warning() -> Option<String> {
+    match SELECTION.get()? {
+        Selection::Pty { warning } => warning.clone(),
+        Selection::Core { .. } => None,
+    }
+}
+
+pub(crate) fn server_backend() -> ServerBackend {
+    match SELECTION.get() {
+        Some(Selection::Core { target, version }) => ServerBackend {
+            kind: "core".into(),
+            core_version: Some(version.clone()),
+            core_session: Some(target.session.clone()),
+            warning: None,
+        },
+        Some(Selection::Pty { warning }) => ServerBackend::pty(warning.clone()),
+        None => ServerBackend::pty(None),
+    }
+}
+
+/// `HERDR_CORE_BIN`, else `hc` on PATH, else the usual install location.
+fn resolve_bin(
+    explicit: Option<OsString>,
+    path: Option<OsString>,
+    home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(explicit) = explicit.filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(explicit));
+    }
+    path.iter()
+        .flat_map(std::env::split_paths)
+        .map(|dir| dir.join(BIN_NAME))
+        .chain(home.map(|home| home.join(INSTALL_DIR).join(BIN_NAME)))
+        .find(|candidate| is_executable(candidate))
+}
+
+fn is_executable(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+/// Precedence: isolated test state, then `HERDR_CORE_SESSION`, then the herdr session's own
+/// name, with `-dev` for debug builds so they never land in a release build's sessions.
+fn core_session(
+    isolated: bool,
+    explicit: Option<String>,
+    herdr_session: Option<&str>,
+    dev_build: bool,
+) -> String {
+    // Core socket names include the session; deep test directories hit the OS path limit.
+    if isolated {
+        return ISOLATED_SESSION.to_owned();
+    }
+    if let Some(explicit) = explicit.filter(|name| !name.is_empty()) {
+        return explicit;
+    }
+    let name = herdr_session.unwrap_or(crate::session::DEFAULT_SESSION_NAME);
+    if dev_build {
+        format!("{name}-dev")
+    } else {
+        name.to_owned()
+    }
 }
 
 fn session_label() -> String {
@@ -112,32 +271,42 @@ impl RunRequest {
 /// Which core a connection reaches, from this process's environment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Target {
-    bin: OsString,
+    bin: PathBuf,
     session: String,
     state_home: Option<PathBuf>,
 }
 
 impl Target {
-    fn from_env() -> Self {
-        let bin = std::env::var_os(BIN_ENV_VAR).unwrap_or_else(|| "hc".into());
+    fn from_env() -> Result<Self, String> {
+        let bin = resolve_bin(
+            std::env::var_os(BIN_ENV_VAR),
+            std::env::var_os("PATH"),
+            std::env::var_os("HOME").map(PathBuf::from),
+        )
+        .ok_or_else(|| {
+            format!(
+                "hc not found (set {BIN_ENV_VAR}, put hc on PATH or install it to ~/{INSTALL_DIR})"
+            )
+        })?;
         let state_home = std::env::var_os(ISOLATE_ENV_VAR)
             .is_some_and(|value| value == "1")
             .then(|| std::env::var_os("XDG_RUNTIME_DIR"))
             .flatten()
             .map(|runtime_dir| PathBuf::from(runtime_dir).join("hc-state"));
-        let session = std::env::var(SESSION_ENV_VAR).unwrap_or_else(|_| {
-            // Core socket names include the session; deep test directories hit the OS path limit.
-            if state_home.is_some() {
-                ISOLATED_SESSION.to_owned()
-            } else {
-                DEFAULT_SESSION.to_owned()
-            }
-        });
-        Self {
+        let explicit = std::env::var(SESSION_ENV_VAR).ok();
+        #[cfg(test)]
+        let explicit = explicit.or_else(|| Some(UNIT_TEST_SESSION.to_owned()));
+        let session = core_session(
+            state_home.is_some(),
+            explicit,
+            crate::session::active_name().as_deref(),
+            cfg!(debug_assertions),
+        );
+        Ok(Self {
             bin,
             session,
             state_home,
-        }
+        })
     }
 }
 
@@ -145,7 +314,11 @@ static CONNECTION: Mutex<Option<Arc<Connection>>> = Mutex::new(None);
 
 /// The process-wide connection, rebuilt when it was lost or the target changed.
 fn connection() -> io::Result<Arc<Connection>> {
-    let target = Target::from_env();
+    let target = match SELECTION.get() {
+        Some(Selection::Core { target, .. }) => target.clone(),
+        _ => Target::from_env()
+            .map_err(|problem| io::Error::new(io::ErrorKind::NotFound, problem))?,
+    };
     let mut current = lock(&CONNECTION);
     if let Some(connection) = current.as_ref() {
         if !connection.client.is_closed() && connection.target == target {
@@ -183,10 +356,7 @@ impl Connection {
             .map_err(|err| {
                 io::Error::new(
                     err.kind(),
-                    format!(
-                        "cannot start herdr-core ({}): {err}",
-                        target.bin.to_string_lossy()
-                    ),
+                    format!("cannot start herdr-core ({}): {err}", target.bin.display()),
                 )
             })?;
         let stderr = child.stderr.take().map(StderrLog::start);
@@ -874,6 +1044,101 @@ mod tests {
     const WAIT: Duration = Duration::from_secs(15);
     // The connection is process-wide and one test deliberately breaks it.
     static SERIAL: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn the_environment_overrides_the_config_either_way() {
+        let on = Some(OsStr::new("1"));
+        let off = Some(OsStr::new("0"));
+        assert!(!backend_requested(None, false));
+        assert!(backend_requested(None, true));
+        assert!(backend_requested(on, false));
+        assert!(!backend_requested(off, true));
+        // Only 1 and 0 override; anything else leaves the config in charge.
+        assert!(backend_requested(Some(OsStr::new("yes")), true));
+        assert!(!backend_requested(Some(OsStr::new("")), false));
+    }
+
+    #[test]
+    fn a_herdr_session_maps_to_the_core_session_of_the_same_name() {
+        assert_eq!(core_session(false, None, None, false), "default");
+        assert_eq!(core_session(false, None, Some("work"), false), "work");
+    }
+
+    #[test]
+    fn debug_builds_map_to_dev_core_sessions() {
+        assert_eq!(core_session(false, None, None, true), "default-dev");
+        assert_eq!(core_session(false, None, Some("work"), true), "work-dev");
+    }
+
+    #[test]
+    fn an_explicit_core_session_wins_over_the_mapping_but_not_isolation() {
+        let explicit = || Some("scratch".to_owned());
+        assert_eq!(
+            core_session(false, explicit(), Some("work"), true),
+            "scratch"
+        );
+        assert_eq!(core_session(false, explicit(), None, false), "scratch");
+        assert_eq!(
+            core_session(false, Some(String::new()), None, false),
+            "default"
+        );
+        assert_eq!(
+            core_session(true, explicit(), Some("work"), true),
+            ISOLATED_SESSION
+        );
+        assert_eq!(core_session(true, None, None, false), ISOLATED_SESSION);
+    }
+
+    #[test]
+    fn hc_is_found_from_the_override_then_path_then_the_install_dir() {
+        let root = std::env::temp_dir().join(format!("herdr-hc-resolve-{}", std::process::id()));
+        let on_path = root.join("path");
+        let home = root.join("home");
+        let installed = home.join(INSTALL_DIR);
+        std::fs::create_dir_all(&on_path).unwrap();
+        std::fs::create_dir_all(&installed).unwrap();
+        let make_executable = |dir: &Path| {
+            let bin = dir.join(BIN_NAME);
+            std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            bin
+        };
+        let path = || Some(on_path.clone().into_os_string());
+        let empty_path = || Some(root.join("empty").into_os_string());
+
+        assert_eq!(resolve_bin(None, path(), Some(home.clone())), None);
+        let installed_bin = make_executable(&installed);
+        assert_eq!(
+            resolve_bin(None, path(), Some(home.clone())),
+            Some(installed_bin.clone())
+        );
+        let path_bin = make_executable(&on_path);
+        assert_eq!(
+            resolve_bin(None, path(), Some(home.clone())),
+            Some(path_bin)
+        );
+        assert_eq!(
+            resolve_bin(None, empty_path(), Some(home.clone())),
+            Some(installed_bin)
+        );
+        // An explicit path is taken as given, so a wrong one is reported, not skipped.
+        assert_eq!(
+            resolve_bin(Some("/nowhere/hc".into()), path(), Some(home.clone())),
+            Some(PathBuf::from("/nowhere/hc"))
+        );
+        std::fs::write(on_path.join(BIN_NAME), "").unwrap();
+        std::fs::set_permissions(
+            on_path.join(BIN_NAME),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_bin(None, path(), None),
+            None,
+            "a file that is not executable is not hc"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     struct Pane {
         terminal: CoreTerminal,

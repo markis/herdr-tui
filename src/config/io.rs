@@ -4,8 +4,12 @@ use tracing::warn;
 
 use super::{model::LoadedConfig, Config, CONFIG_PATH_ENV_VAR};
 
+/// Starts the startup warning a server gives when `core.enabled` cannot be honoured.
+pub const CORE_BACKEND_DIAGNOSTIC_PREFIX: &str = "herdr-core backend unavailable: ";
+
 const KNOWN_TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "advanced",
+    "core",
     "experimental",
     "keys",
     "onboarding",
@@ -209,6 +213,17 @@ pub fn config_diagnostic_summary(diagnostics: &[String]) -> Option<String> {
         .and_then(|name| name.to_str())
         .unwrap_or("config.toml")
         .to_string();
+    // `herdr config check` cannot see why the backend fell back, so the banner names it.
+    if let Some(core) = diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.starts_with(CORE_BACKEND_DIAGNOSTIC_PREFIX))
+    {
+        return Some(if diagnostics.len() == 1 {
+            core.clone()
+        } else {
+            format!("{core}; {target} also has warnings; herdr config check")
+        });
+    }
     let read_error = diagnostics
         .iter()
         .any(|diagnostic| diagnostic.starts_with("config read error:"));
@@ -326,6 +341,14 @@ fn load_live_config_from_str(content: &str) -> Result<LoadedConfig, Vec<String>>
         &mut diagnostics,
         &mut invalid_sections,
         |section| config.server = section,
+    );
+    load_live_section(
+        table,
+        "core",
+        "core config",
+        &mut diagnostics,
+        &mut invalid_sections,
+        |section| config.core = section,
     );
     load_live_section(
         table,
@@ -793,6 +816,25 @@ mod tests {
     }
 
     #[test]
+    fn config_diagnostic_summary_names_the_core_backend_problem() {
+        let core = format!("{CORE_BACKEND_DIAGNOSTIC_PREFIX}hc not found; panes use local PTYs");
+        assert_eq!(
+            config_diagnostic_summary(std::slice::from_ref(&core)),
+            Some(core.clone())
+        );
+        let mixed = vec![
+            "unknown config key ui.mouse_captur; ignoring key".to_string(),
+            core.clone(),
+        ];
+        assert_eq!(
+            config_diagnostic_summary(&mixed),
+            Some(format!(
+                "{core}; config.toml also has warnings; herdr config check"
+            ))
+        );
+    }
+
+    #[test]
     fn config_diagnostic_summary_reports_unknown_keys_compactly() {
         let diagnostics = vec![
             "unknown config key ui.mouse_captur; ignoring key".to_string(),
@@ -898,6 +940,22 @@ resume_agents_on_restore = true
         assert!(loaded.config.session.resume_agents_on_restore);
         assert!(loaded.diagnostics.is_empty());
         assert!(loaded.invalid_sections.is_empty());
+    }
+
+    #[test]
+    fn core_enabled_defaults_off_and_parses_at_startup_and_on_reload() {
+        assert!(!Config::default().core.enabled);
+
+        let startup: Config = toml::from_str("[core]\nenabled = true\n").unwrap();
+        assert!(startup.core.enabled);
+
+        let loaded = load_live_config_from_str("[core]\nenabled = true\n").unwrap();
+        assert!(loaded.config.core.enabled);
+        assert!(loaded.diagnostics.is_empty());
+
+        let invalid = load_live_config_from_str("[core]\nenabled = \"yes\"\n").unwrap();
+        assert!(!invalid.config.core.enabled);
+        assert_eq!(invalid.invalid_sections, vec!["core".to_string()]);
     }
 
     #[test]
