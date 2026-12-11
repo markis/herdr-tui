@@ -11,9 +11,13 @@ hc_bin="$(command -v hc)" || {
 # Each isolated test server starts its own core under <XDG_RUNTIME_DIR>/hc-state.
 # Only cores holding files there are ours to stop.
 test_core_pids() {
-  local pid
+  local pid socket
   for pid in $(pgrep -f 'hc-launchd|herdr-core hold' || true); do
-    if lsof -p "$pid" 2>/dev/null | grep -q '/hc-state/'; then
+    # A holder may have no state file open, so its socket location decides too.
+    socket="$(ps -o command= -p "$pid" 2>/dev/null | sed -n 's/.*--socket \([^ ]*\).*/\1/p')"
+    if [ -n "$socket" ] && [ -d "$(dirname "$(dirname "$socket")")/hc-state" ]; then
+      echo "$pid"
+    elif lsof -p "$pid" 2>/dev/null | grep -q '/hc-state/'; then
       echo "$pid"
     fi
   done
