@@ -37,6 +37,18 @@
       ]
     },
     {
+      "id": "core",
+      "title": "herdr-core",
+      "keys": [
+        {
+          "key": "core.enabled",
+          "type": "boolean",
+          "default": "false",
+          "description": "Run panes in herdr-core (hc) terminals instead of local PTYs. The herdr session uses the hc session of the same name. Applies at server startup and requires a restart. HERDR_CORE_BACKEND=1 or 0 overrides it. If hc is missing or incompatible, the server starts on PTYs and shows a warning."
+        }
+      ]
+    },
+    {
       "id": "theme",
       "title": "Theme",
       "keys": [

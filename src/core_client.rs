@@ -451,6 +451,7 @@ fn read_frames(inner: &Inner, reader: &mut BufReader<BoxReader>) -> String {
 pub(crate) struct CoreClient {
     inner: Arc<Inner>,
     features: Vec<String>,
+    version: String,
 }
 
 impl CoreClient {
@@ -496,11 +497,24 @@ impl CoreClient {
                     .collect()
             })
             .unwrap_or_default();
-        Ok(Self { inner, features })
+        let version = hello
+            .get("version")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        Ok(Self {
+            inner,
+            features,
+            version,
+        })
     }
 
     pub(crate) fn has_feature(&self, feature: &str) -> bool {
         self.features.iter().any(|f| f == feature)
+    }
+
+    pub(crate) fn version(&self) -> &str {
+        &self.version
     }
 
     /// One JSON-RPC call with the default timeout; safe from any thread.

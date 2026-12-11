@@ -9169,6 +9169,16 @@
           "oneOf": [
             {
               "properties": {
+                "backend": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/success_response/$defs/ServerBackend"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "capabilities": {
                   "anyOf": [
                     {
@@ -10417,6 +10427,40 @@
               "type": "object"
             }
           ]
+        },
+        "ServerBackend": {
+          "description": "Where this server runs pane programs.",
+          "properties": {
+            "core_session": {
+              "description": "The herdr-core session this server's panes run in.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "core_version": {
+              "description": "The herdr-core version from its `hello` reply.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "description": "`pty` (local pseudo-terminals) or `core` (herdr-core terminals).",
+              "type": "string"
+            },
+            "warning": {
+              "description": "Why the core backend was requested but not used.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
         },
         "ServerCapabilities": {
           "properties": {

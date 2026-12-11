@@ -235,6 +235,11 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # headless_cols = 120
 # headless_rows = 40
 
+# Run panes in herdr-core (hc) terminals instead of local PTYs.
+# Read at server start; HERDR_CORE_BACKEND=1 or 0 overrides it. Requires a server restart.
+# [core]
+# enabled = false
+
 # [worktrees]
 # directory = "~/.herdr/worktrees"
 

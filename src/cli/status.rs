@@ -75,6 +75,7 @@ enum ServerRuntimeStatus {
         version: Option<String>,
         protocol: Option<u32>,
         capabilities: Option<crate::api::schema::ServerCapabilities>,
+        backend: Option<crate::api::schema::ServerBackend>,
     },
     NotRunning,
 }
@@ -152,6 +153,7 @@ fn print_server_status_body(server: &ServerRuntimeStatus, indent: &str) {
             version,
             protocol,
             capabilities,
+            backend,
         } => {
             println!("{indent}status: running");
             println!("{indent}version: {}", option_label(version.as_deref()));
@@ -165,11 +167,29 @@ fn print_server_status_body(server: &ServerRuntimeStatus, indent: &str) {
                 compatibility_label(*protocol)
             );
             println!("{indent}socket: {}", super::target::socket_label());
+            print_backend(backend.as_ref(), indent);
         }
         ServerRuntimeStatus::NotRunning => {
             println!("{indent}status: not running");
             println!("{indent}socket: {}", super::target::socket_label());
         }
+    }
+}
+
+fn print_backend(backend: Option<&crate::api::schema::ServerBackend>, indent: &str) {
+    let Some(backend) = backend else {
+        println!("{indent}backend: unknown");
+        return;
+    };
+    println!("{indent}backend: {}", backend.kind);
+    if let Some(version) = &backend.core_version {
+        println!("{indent}core_version: {version}");
+    }
+    if let Some(session) = &backend.core_session {
+        println!("{indent}core_session: {session}");
+    }
+    if let Some(warning) = &backend.warning {
+        println!("{indent}backend_warning: {warning}");
     }
 }
 
@@ -179,6 +199,7 @@ fn read_server_runtime_status() -> std::io::Result<ServerRuntimeStatus> {
             version: status.version,
             protocol: status.protocol,
             capabilities: status.capabilities,
+            backend: status.backend,
         }),
         Err(err) if super::target::is_remote() => Err(super::target::remote_error(
             super::api_client_error_to_io(err),
@@ -265,6 +286,8 @@ struct ServerStatusJson {
     version: Option<String>,
     protocol: Option<u32>,
     capabilities: Option<ServerCapabilitiesJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backend: Option<crate::api::schema::ServerBackend>,
     compatible: Option<bool>,
     endpoint_compatible: Option<bool>,
     socket: String,
@@ -313,6 +336,7 @@ fn server_status_json(server: &ServerRuntimeStatus) -> ServerStatusJson {
             version,
             protocol,
             capabilities,
+            backend,
         } => ServerStatusJson {
             status: "running",
             running: true,
@@ -328,6 +352,7 @@ fn server_status_json(server: &ServerRuntimeStatus) -> ServerStatusJson {
                     health_check: capabilities.health_check,
                     ssh_agent_registration: capabilities.ssh_agent_registration,
                 }),
+            backend: backend.clone(),
             compatible: protocol.map(|value| value == crate::protocol::PROTOCOL_VERSION),
             endpoint_compatible: capabilities.as_ref().and_then(|capabilities| {
                 capabilities.endpoint_protocol_generation.map(|generation| {
@@ -345,6 +370,7 @@ fn server_status_json(server: &ServerRuntimeStatus) -> ServerStatusJson {
             version: None,
             protocol: None,
             capabilities: None,
+            backend: None,
             compatible: None,
             endpoint_compatible: None,
             socket: api::socket_path().display().to_string(),
@@ -426,7 +452,15 @@ mod tests {
                 health_check: true,
                 ssh_agent_registration: false,
             }),
+            backend: Some(crate::api::schema::ServerBackend::pty(None)),
         }
+    }
+
+    #[test]
+    fn status_json_reports_the_backend() {
+        let server = running_server(Some("test"), None);
+        let value = serde_json::to_value(server_status_json(&server)).unwrap();
+        assert_eq!(value["backend"], serde_json::json!({"kind": "pty"}));
     }
 
     #[test]

@@ -67,6 +67,13 @@ pub(crate) fn start_server_with_stop_control(
     start_server_inner(api_tx, event_hub, default_capabilities(), Some(server_stop))
 }
 
+fn server_backend() -> crate::api::schema::ServerBackend {
+    #[cfg(unix)]
+    return crate::core_backend::server_backend();
+    #[cfg(not(unix))]
+    crate::api::schema::ServerBackend::pty(None)
+}
+
 fn default_capabilities() -> Option<ServerCapabilities> {
     Some(ServerCapabilities {
         live_handoff: crate::platform::capabilities().live_handoff,
@@ -563,6 +570,7 @@ fn handle_request(
                 version: crate::build_info::version(),
                 protocol: crate::protocol::PROTOCOL_VERSION,
                 capabilities,
+                backend: Some(server_backend()),
             },
         })
         .unwrap_or_else(|_| {

@@ -171,6 +171,8 @@ pub struct App {
     pane_host_appearance: Option<crate::terminal_theme::HostAppearance>,
     startup_per_agent_delay: Duration,
     resume_agents_on_restore: bool,
+    /// `core.enabled` as configured at start; the backend is chosen once per server.
+    core_enabled_config: bool,
     next_agent_resume_at: Option<Instant>,
     pub(crate) session_save_deadline: Option<Instant>,
     pub(crate) session_save_thread: Option<std::thread::JoinHandle<()>>,
@@ -702,6 +704,7 @@ impl App {
             pending_agent_resume_deadline: None,
             pending_host_appearance_deadline: None,
             pane_host_appearance: None,
+            core_enabled_config: config.core.enabled,
             startup_per_agent_delay: Duration::from_millis(
                 config.session.startup_per_agent_delay_ms.into(),
             ),
@@ -986,6 +989,14 @@ impl App {
                     .into(),
             );
         }
+
+        if !invalid_section("core") && config.core.enabled != self.core_enabled_config {
+            diagnostics
+                .push("core.enabled changes require restarting Herdr; kept current setting".into());
+        }
+        // The fallback lasts until a restart, so a reload keeps reporting it.
+        #[cfg(unix)]
+        diagnostics.extend(crate::core_backend::startup_warning());
 
         let graphics_config_valid = !invalid_section("terminal")
             && (config.terminal.kitty_graphics.is_some() || !invalid_section("experimental"));
@@ -1911,6 +1922,22 @@ mod tests {
         let report = app.apply_live_config(&config, &[], &["session".into()], false);
         assert!(report.diagnostics.is_empty());
         assert_eq!(app.startup_per_agent_delay, Duration::from_millis(100));
+    }
+
+    #[test]
+    fn reload_config_reports_core_enabled_requires_restart() {
+        let mut app = test_app();
+        let mut config = Config::default();
+        config.core.enabled = true;
+        let report = app.apply_live_config(&config, &[], &[], false);
+        assert_eq!(report.status, crate::config::ConfigReloadStatus::Partial);
+        assert_eq!(
+            report.diagnostics,
+            vec!["core.enabled changes require restarting Herdr; kept current setting"]
+        );
+
+        let report = app.apply_live_config(&config, &[], &["core".into()], false);
+        assert!(report.diagnostics.is_empty());
     }
 
     #[test]

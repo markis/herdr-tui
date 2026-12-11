@@ -56,3 +56,30 @@ pub struct ServerCapabilities {
     #[serde(default)]
     pub ssh_agent_registration: bool,
 }
+
+/// Where this server runs pane programs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ServerBackend {
+    /// `pty` (local pseudo-terminals) or `core` (herdr-core terminals).
+    pub kind: String,
+    /// The herdr-core version from its `hello` reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_version: Option<String>,
+    /// The herdr-core session this server's panes run in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_session: Option<String>,
+    /// Why the core backend was requested but not used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+impl ServerBackend {
+    pub fn pty(warning: Option<String>) -> Self {
+        Self {
+            kind: "pty".into(),
+            core_version: None,
+            core_session: None,
+            warning,
+        }
+    }
+}

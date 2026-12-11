@@ -3,6 +3,9 @@
 # Usage: scripts/test-core-backend.sh [nextest filter args...]
 set -euo pipefail
 
+# Test servers without an isolated runtime dir, and in-process unit tests, share this core session.
+scratch_session=herdr-test
+
 hc_bin="$(command -v hc)" || {
   echo "hc is not on PATH" >&2
   exit 1
@@ -31,8 +34,8 @@ stop_test_cores() {
   # A surviving holder restarts its core, so anything left is ended outright.
   pids="$(test_core_pids)"
   [ -n "$pids" ] && echo "$pids" | xargs kill -9 2>/dev/null || true
-  # In-process unit tests share the scratch session in the real state directory.
-  HC_SESSION=herdr-spike "$hc_bin" server stop >/dev/null 2>&1 || true
+  # The scratch session lives in the real state directory, so it is stopped by name.
+  HC_SESSION="$scratch_session" "$hc_bin" server stop >/dev/null 2>&1 || true
 }
 trap stop_test_cores EXIT
 
@@ -42,6 +45,7 @@ env -u HERDR_SOCKET_PATH -u HERDR_CLIENT_SOCKET_PATH -u HERDR_ENV \
   HERDR_CORE_BACKEND=1 \
   HERDR_CORE_STATE_FROM_RUNTIME_DIR=1 \
   HERDR_CORE_BIN="$hc_bin" \
+  HERDR_CORE_SESSION="$scratch_session" \
   cargo nextest run --locked --no-fail-fast \
   --status-level fail --final-status-level fail \
   --failure-output final --success-output never "$@" || status=$?
