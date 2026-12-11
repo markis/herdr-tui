@@ -161,7 +161,7 @@ Revised 2026-12-11: the owner chose two-way sharing. The full design, with herdr
 - **Remote machines.** Each machine has its own `herdr-app` document on its own core, synced by the herdr server running there.
 - **Mobile.** Whether it reads or writes this document is unknown; its source was not available.
 
-Stages: (1) read-only mirror behind `core.share_layout`, in progress; (2) writes on mirrored workspaces; (3) TUI workspaces live in the document, with seeding, import and `herdr server detach`; (4) remote machines.
+Stages: (1) read-only mirror behind `core.share_layout`: done 2026-12-11. herdr-app spaces appear as workspaces marked `⇄`, terminals attach by address, other block types are placeholders, structural edits are refused with a notice, and nothing from the mirror is killed, removed or written. Checked by tests playing herdr-app against an isolated core and by hand through the TUI, but not yet against the real herdr-app; (2) writes on mirrored workspaces; (3) TUI workspaces live in the document, with seeding, import and `herdr server detach`; (4) remote machines.
 
 ## 7. Requirements
 
