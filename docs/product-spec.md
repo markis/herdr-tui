@@ -123,7 +123,7 @@ Requires `automatic_input` in core's `hello.features`. `size_control` is optiona
 
 ### 6.4 Persistence
 
-- The model is stored in a core document named `herdr.session` (`doc.get` / `doc.set`, optimistic versioning, 1 MiB limit). This replaces `session.json`.
+- Layout is stored in the shared `herdr-app` core document when `core.share_layout` is on (section 6.6); otherwise in `session.json` as today. `session.json` always keeps the private per-device and per-pane data. The earlier plan for a separate `herdr.session` document is dropped.
 - `session-snapshots/` (up to 48, at most one per 15 minutes) and `session-backups/` keep their on-disk behavior beside the herdr config directory, written from the document.
 - Plugins registry (`plugins.json`), saved-machine profiles' herdr-side fields (label, enabled, collapsed state) and client UI preferences stay in herdr's config and state directories.
 - Agent session references and resume commands live in the model, as today.
@@ -141,15 +141,27 @@ Decided 2026-12-11 (this reverses the earlier acceptance of deviation 3 in secti
 
 Alternatives considered and rejected in `.local/prd/m0/w3-remote-transport.md`: tunnelling through `machine.exec`; no remote server at all (breaks detection, integrations and plugins on remotes); syncing the model through core documents (slow, and still needs a command path).
 
-### 6.6 Coexistence with herdr-app and mobile
+### 6.6 Shared layout with herdr-app and mobile
 
-- **TUI terminals in other clients.** Every pane is an ordinary core terminal, so herdr-app, mobile and `hc ls` list it. Panes get a readable core `name` where one is set, and `herdr.*` labels.
-- **Other clients' terminals in the TUI.** Terminals without `herdr.*` labels, and labelled terminals that no pane claims after a restart, appear in a separate "Unassigned" sidebar group per machine. Until that group exists they keep running untouched: a restarted server removes only finished records labelled for its own session and never kills a live terminal it does not own a pane for. Opening one adopts it into a pane in the current tab (labels are added; the program is untouched). Nothing is adopted automatically.
-- **Shared viewing.** When herdr and another client view the same terminal, core decides whose grid applies. Verified in the spike: `hc read` and `hc keys` from outside work on a herdr pane and the TUI shows the result.
-- **Closing** (decided 2026-12-11). Closing a pane that was adopted from another client detaches and removes the labels; it does not kill the program. Panes the TUI created are killed on close, as today.
-- **Layout is not shared.** herdr-app keeps its own layout (a core document named `herdr-app` appears in the core API docs). Its format is not documented in the material read, so the TUI neither reads nor writes it. Workspaces, tabs and splits made in one client do not appear in the other.
-- **Status can differ.** herdr-app and mobile show only what a program reports through OSC 7501. The TUI also detects state from the screen. An agent may show `blocked` in the TUI and nothing in the app. The TUI cannot publish its detected state into core.
-- **Machines are shared.** Machines added in either client are the same core machines.
+Revised 2026-12-11: the owner chose two-way sharing. The full design, with herdr-app source references, is in `.local/prd/m2/ws-shared-layout.md`.
+
+- **One layout.** herdr-app stores its layout in the core document `herdr-app`: spaces, tabs, and a tree of rows and columns ending in blocks; a terminal block holds the core address. With `[core] share_layout = true` that document is the source of truth for the TUI's workspaces, tabs and pane trees. herdr workspaces map to spaces, tabs to tabs, binary splits to rows and columns with weights, pane labels to node titles.
+- **Private state stays private.** Focus, zoom, active tab, agent session references and resume commands stay in `session.json`, keyed by document ids and terminal addresses. herdr-app keeps its own equivalent.
+- **Reading.** Subscribe, then read; re-read on the document's events, on `missed` and after a reconnect. A change made in herdr-app appears in the TUI live. A pane removed by the other client is detached, never killed.
+- **Writing.** The TUI patches the document in place: read, apply one intent (split, close, rename, move, resize), validate, write with the version, retry on conflict. It never regenerates the document from its own model, and carries through everything it does not understand. A validator mirroring herdr-app's parsing rules runs before every write, because a document herdr-app cannot parse makes its layout for that machine unavailable.
+- **Write discipline.** Only structural changes are written, never focus or mid-drag resizes: herdr-app drops its own unsent edit when it loses a write conflict.
+- **Format drift.** The document has no version field. On a node type or content form it does not know, the TUI shows a placeholder and goes read-only for that document, with a banner.
+- **Other block types** (herdr-app mods, agent and context blocks, stacks, floats) show as read-only placeholder panes and are preserved.
+- **Labels.** Terminals the TUI starts for shared panes also carry herdr-app's `herdr.space` and `herdr.tab` labels, so herdr-app adopts them if the TUI dies between starting the terminal and writing the document. A path that detaches without killing clears those labels.
+- **Closing** (decided 2026-12-11, replacing the earlier "adopted panes detach" rule). Closing a pane, tab or workspace kills every terminal in it, whoever started it, as herdr-app does.
+- **Stopping** (decided 2026-12-11). With sharing on, `herdr server stop` and SIGTERM detach and leave programs running, because killing them would make herdr-app prune the panes and both clients would lose the layout. `herdr server stop --kill` keeps the old behaviour.
+- **Existing TUI workspaces** (decided 2026-12-11). Never merged silently. If the document is empty the TUI seeds it; if both exist, `herdr layout import` appends the TUI's workspaces as new spaces.
+- **Terminals in no space.** herdr-app does not show them. The TUI lists them in an "Unassigned" group; opening one places it in the current tab, which writes the document.
+- **Status can differ.** herdr-app and mobile show only what a program reports through OSC 7501; the TUI also detects state from the screen.
+- **Remote machines.** Each machine has its own `herdr-app` document on its own core, synced by the herdr server running there.
+- **Mobile.** Whether it reads or writes this document is unknown; its source was not available.
+
+Stages: (1) read-only mirror behind `core.share_layout`, in progress; (2) writes on mirrored workspaces; (3) TUI workspaces live in the document, with seeding, import and the new stop behaviour; (4) remote machines.
 
 ## 7. Requirements
 
@@ -270,7 +282,9 @@ Decided (2026-12-11):
 - **Remote transport**: keep herdr's SSH bridge; core runs terminals on each machine (section 6.5).
 - **`TERM_PROGRAM=ghostty`** on core-backed panes is accepted.
 
-Still open: the minimum herdr-core version (section 10). Until decided, 0.1.23 is the floor.
+- **Shared layout**: two-way, through herdr-app's document, with the closing, stopping and import rules in section 6.6.
+
+Still open: the minimum herdr-core version (section 10), and whether `keep` applies to panes started with an explicit command (section 9). Until decided, 0.1.23 is the floor.
 
 ## 14. Sources and limits
 
