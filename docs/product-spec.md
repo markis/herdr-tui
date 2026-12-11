@@ -161,7 +161,20 @@ Revised 2026-12-11: the owner chose two-way sharing. The full design, with herdr
 - **Remote machines.** Each machine has its own `herdr-app` document on its own core, synced by the herdr server running there.
 - **Mobile.** Whether it reads or writes this document is unknown; its source was not available.
 
-Stages: (1) read-only mirror behind `core.share_layout`: done 2026-12-11. herdr-app spaces appear as workspaces marked `⇄`, terminals attach by address, other block types are placeholders, structural edits are refused with a notice, and nothing from the mirror is killed, removed or written. Checked by tests playing herdr-app against an isolated core and by hand through the TUI, but not yet against the real herdr-app; (2) writes on mirrored workspaces: done 2026-12-11. Split, close, rename, swap, move, resize (once a drag rests), tab and space edits patch the document through a validated compare-and-swap loop; new panes run their labelled terminal first; closes and `server stop` end the shared terminals; an unknown format makes the document read-only with a banner. Checked against an isolated core and herdr-app's own decoder, not against the running herdr-app; (3) TUI workspaces live in the document, with seeding, import and `herdr server detach`; (4) remote machines.
+Stages:
+
+1. **Read-only mirror**: done 2026-12-11. herdr-app spaces appear as workspaces marked `⇄`, terminals attach by address, other block types are placeholders.
+2. **Writes on shared workspaces**: done 2026-12-11. Split, close, rename, swap, move and resize for panes; new, rename, move and close for tabs; rename, move and close for spaces. Panes the TUI starts there carry herdr's pane environment and herdr-app's labels. Checked by tests playing herdr-app against an isolated core (including a concurrent foreign write), by decoding 24 TUI-written documents with herdr-app's own document types, and by hand through the TUI. Not yet run against the real herdr-app.
+3. **TUI workspaces live in the document**: seeding an empty document, `herdr layout import`, `workspace create` making a shared space, `herdr server detach`, and the "Unassigned" group. Not started.
+4. **Remote machines.** Not started.
+
+Known limits of stages 1 and 2:
+
+- Panes herdr-app starts have no `HERDR_PANE_ID`, `HERDR_SOCKET_PATH` or `HERDR_ENV`. Screen and process detection work there, but agent hook integrations, `herdr pane current` and the herdr skill do not. Only panes the TUI starts are fully integrated.
+- A drag resize is written once, 300 ms after it settles.
+- `layout.apply`, plugin panes other than popups, worktree removal and block moves that mix native and shared workspaces are refused in shared workspaces.
+- A herdr-app stack shows as one placeholder; its terminals are not attached.
+- The validator does not check herdr-app's look fields (colors, borders, padding); the TUI never writes those.
 
 ## 7. Requirements
 
