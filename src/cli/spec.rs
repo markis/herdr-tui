@@ -115,8 +115,8 @@ fn write_requested_help(
 
 fn update_command() -> Command {
     Command::new("update")
-        .about("Download and install the latest version")
-        .arg(flag("handoff").help("Try live handoff after installing"))
+        .about("Explain how to update this source build")
+        .arg(flag("handoff").help("Accepted for compatibility; installs nothing"))
 }
 
 fn status_command() -> Command {

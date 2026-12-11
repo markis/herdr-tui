@@ -513,7 +513,7 @@ impl App {
         let latest_release_notes = crate::release_notes::load_latest();
         let update_available = latest_release_notes
             .as_ref()
-            .filter(|notes| notes.preview)
+            .filter(|notes| notes.preview && crate::update::UPSTREAM_RELEASES_ENABLED)
             .map(|notes| notes.version.clone());
         let latest_release_notes_available = latest_release_notes.is_some();
         let update_install_command = crate::update::update_install_command().to_string();
@@ -626,8 +626,10 @@ impl App {
         // Background auto-update is disabled for non-persistent test apps
         // and in debug/test builds so local development never mutates the
         // running binary out from under spawned test processes.
-        let version_check_enabled =
-            background_update_check_enabled(policy.background_updates, config.update.version_check);
+        let version_check_enabled = background_update_check_enabled(
+            policy.background_updates,
+            crate::update::version_check_enabled(config.update.version_check),
+        );
         let manifest_check_enabled = background_update_check_enabled(
             policy.background_updates,
             config.update.manifest_check,
@@ -690,7 +692,9 @@ impl App {
                 .then_some(Instant::now() + AUTO_UPDATE_CHECK_INTERVAL),
             next_agent_manifest_update_check: manifest_check_enabled
                 .then_some(Instant::now() + AUTO_UPDATE_CHECK_INTERVAL),
-            update_version_check_enabled: config.update.version_check,
+            update_version_check_enabled: crate::update::version_check_enabled(
+                config.update.version_check,
+            ),
             update_manifest_check_enabled: config.update.manifest_check,
             loaded_host_cursor: config.ui.host_cursor,
             agent_metadata_deadline: None,
@@ -1022,7 +1026,8 @@ impl App {
             let now = Instant::now();
             let previous_version_check_enabled = self.update_version_check_enabled;
             let previous_manifest_check_enabled = self.update_manifest_check_enabled;
-            self.update_version_check_enabled = config.update.version_check;
+            self.update_version_check_enabled =
+                crate::update::version_check_enabled(config.update.version_check);
             self.update_manifest_check_enabled = config.update.manifest_check;
 
             if !self.update_version_check_enabled {
@@ -1613,7 +1618,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_restores_preview_update_available_from_saved_notes() {
+    fn startup_ignores_preview_update_available_from_saved_notes() {
         let _guard = config_env_lock().lock().unwrap();
         let path = temp_config_path("startup-preview-update-available");
         std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
@@ -1623,7 +1628,7 @@ mod tests {
 
         let app = test_app();
 
-        assert_eq!(app.state.update_available.as_deref(), Some("99.99.99"));
+        assert_eq!(app.state.update_available, None);
         assert!(app.state.latest_release_notes_available);
         assert_eq!(
             app.state

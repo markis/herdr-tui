@@ -130,7 +130,7 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # so existing preview installs stay there until explicitly switched.
 # channel = "stable"
 
-# Check herdr.dev for new Herdr versions in the background.
+# Ignored: this source build never checks herdr.dev for new Herdr versions.
 # version_check = true
 
 # Check herdr.dev for remote agent-detection manifest updates in the background.
@@ -642,7 +642,7 @@ fn main() -> io::Result<()> {
                 "herdr status [server|client]",
                 "Show local client and running server status",
             ),
-            ("herdr update", "Download and install the latest version"),
+            ("herdr update", "Explain how to update this source build"),
             ("herdr completion zsh", "Generate shell completions for zsh"),
             (
                 "herdr server stop",
