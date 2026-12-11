@@ -158,6 +158,10 @@ fn run_channel_command(args: &[String]) -> std::io::Result<i32> {
     match args.first().map(|arg| arg.as_str()) {
         Some("set") => channel_set(&args[1..]),
         Some("show") if args.len() == 1 => {
+            if !crate::update::UPSTREAM_RELEASES_ENABLED {
+                println!("{}", crate::update::SELF_UPDATE_DISABLED_MESSAGE);
+                return Ok(0);
+            }
             let config = crate::config::Config::load().config;
             println!("{}", config.update.channel.as_str());
             Ok(0)
@@ -178,6 +182,10 @@ fn channel_set(args: &[String]) -> std::io::Result<i32> {
         eprintln!("usage: herdr channel set <stable|preview>");
         return Ok(2);
     };
+    if !crate::update::UPSTREAM_RELEASES_ENABLED {
+        eprintln!("{}", crate::update::SELF_UPDATE_DISABLED_MESSAGE);
+        return Ok(1);
+    }
 
     if let Some(reason) = channel_set_rejection(
         channel,
