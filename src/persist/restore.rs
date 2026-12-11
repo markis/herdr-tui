@@ -555,9 +555,11 @@ fn restore_tab(
         let cwd = saved_cwd;
         let has_import = old_id.is_some_and(|old_id| imported_panes.contains_key(old_id));
         #[cfg(unix)]
-        let saved_core_terminal = saved_pane
-            .and_then(|pane| pane.core_terminal.as_deref())
-            .and_then(|key| runtime_context.adoptable.borrow_mut().remove(key));
+        let saved_core_terminal = saved_pane.and_then(|pane| {
+            let key = pane.core_terminal.as_deref()?;
+            let terminal = runtime_context.adoptable.borrow_mut().remove(key)?;
+            Some(terminal.with_saved_pid(pane.core_pid))
+        });
         #[cfg(not(unix))]
         let saved_core_terminal: Option<()> = None;
         if !has_import && saved_core_terminal.is_none() && !cwd.is_dir() {
@@ -1640,6 +1642,7 @@ mod tests {
                             agent_resume: None,
                             launch_argv: None,
                             core_terminal: None,
+                            core_pid: None,
                         },
                     )]),
                     zoomed: false,
@@ -1723,6 +1726,7 @@ mod tests {
                                 agent_resume: None,
                                 launch_argv: None,
                                 core_terminal: None,
+                                core_pid: None,
                             },
                         ),
                         (
@@ -1736,6 +1740,7 @@ mod tests {
                                 agent_resume: None,
                                 launch_argv: None,
                                 core_terminal: None,
+                                core_pid: None,
                             },
                         ),
                     ]),
@@ -1791,6 +1796,7 @@ mod tests {
                     agent_resume: None,
                     launch_argv: None,
                     core_terminal: None,
+                    core_pid: None,
                 },
             )
         };
@@ -1808,6 +1814,7 @@ mod tests {
             agent_resume: None,
             launch_argv: None,
             core_terminal: None,
+            core_pid: None,
         };
         let snapshot = SessionSnapshot {
             version: super::super::snapshot::SNAPSHOT_VERSION,
@@ -1961,6 +1968,7 @@ mod tests {
                             agent_resume: None,
                             launch_argv: None,
                             core_terminal: None,
+                            core_pid: None,
                         },
                     )]),
                     zoomed: false,
@@ -2268,6 +2276,7 @@ mod tests {
                 agent_resume: None,
                 launch_argv: None,
                 core_terminal: None,
+                core_pid: None,
             },
         );
         let mut history = SessionHistorySnapshot {

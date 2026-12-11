@@ -318,6 +318,56 @@ impl App {
     }
 }
 
+impl App {
+    /// Core gave a pane a fresh shell in place of its lost program: detect from scratch and
+    /// type the agent's resume command, as session restore does.
+    pub(crate) fn resume_agent_after_program_restart(&mut self, pane_id: crate::layout::PaneId) {
+        let Some((ws_idx, pane)) = self.find_pane(pane_id) else {
+            return;
+        };
+        let terminal_id = pane.attached_terminal_id.clone();
+        let Some(runtime) =
+            self.state
+                .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws_idx, pane_id)
+        else {
+            return;
+        };
+        runtime.reset_agent_detection();
+        if !self.resume_agents_on_restore {
+            return;
+        }
+        let Some(terminal) = self.state.terminals.get(&terminal_id) else {
+            return;
+        };
+        let Some(plan) = terminal.agent_resume_plan() else {
+            return;
+        };
+        let Some(mut input) = shell_command_from_argv(&plan.argv) else {
+            return;
+        };
+        input.push('\r');
+        if let Err(err) = runtime.try_send_bytes(Bytes::from(input)) {
+            tracing::warn!(
+                pane = pane_id.raw(),
+                terminal = %terminal_id,
+                agent = %plan.agent,
+                err = %err,
+                "failed to send agent resume command to the restarted shell"
+            );
+            return;
+        }
+        tracing::info!(
+            pane = pane_id.raw(),
+            terminal = %terminal_id,
+            agent = %plan.agent,
+            "resumed agent in the shell core restarted"
+        );
+        if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
+            terminal.respawn_shell_on_exit = false;
+        }
+    }
+}
+
 fn derived_pending_agent_resume_pane_infos(
     tab: &crate::workspace::Tab,
     terminal_area: Rect,
@@ -966,5 +1016,115 @@ mod tests {
             Some("claude --resume 'session with '\\'' quote'")
         );
         assert_eq!(shell_command_from_argv(&[]), None);
+    }
+
+    #[cfg(unix)]
+    fn app_with_qwen_session(
+        resume_agents: bool,
+    ) -> (
+        App,
+        crate::layout::PaneId,
+        crate::terminal::TerminalId,
+        tokio::sync::mpsc::Receiver<Bytes>,
+    ) {
+        let mut config = crate::config::Config::default();
+        config.session.resume_agents_on_restore = resume_agents;
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &config,
+            crate::app::AppPolicy::TEST,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        app.state.workspaces = vec![crate::workspace::Workspace::test_new("kept")];
+        app.state.ensure_test_terminals();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_detected_state(
+            Some(crate::detect::Agent::Qwen),
+            crate::detect::AgentState::Working,
+        );
+        terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+            source: "herdr:qwen".into(),
+            agent: "qwen".into(),
+            session_ref: crate::agent_resume::AgentSessionRef::id("sess-1").unwrap(),
+        });
+        let (runtime, input) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        app.terminal_runtimes.insert(terminal_id.clone(), runtime);
+        (app, pane_id, terminal_id, input)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_lost_program_exits_its_agent_but_keeps_the_session_reference() {
+        let (mut app, pane_id, terminal_id, mut input) = app_with_qwen_session(true);
+
+        app.handle_internal_event(crate::events::AppEvent::PaneProgramLost { pane_id });
+
+        let terminal = &app.state.terminals[&terminal_id];
+        assert_eq!(terminal.effective_known_agent(), None);
+        assert_ne!(terminal.state, crate::detect::AgentState::Working);
+        assert_eq!(
+            terminal.agent_resume_plan().map(|plan| plan.argv),
+            Some(vec!["qwen".into(), "--resume".into(), "sess-1".into()])
+        );
+        assert!(input.try_recv().is_err(), "nothing is typed on loss");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_restarted_program_types_the_resume_command_once() {
+        let (mut app, pane_id, _, mut input) = app_with_qwen_session(true);
+
+        app.handle_internal_event(crate::events::AppEvent::PaneProgramLost { pane_id });
+        app.handle_internal_event(crate::events::AppEvent::PaneProgramRestarted { pane_id });
+
+        assert_eq!(
+            input.try_recv().ok().as_deref(),
+            Some(&b"qwen --resume sess-1\r"[..])
+        );
+        assert!(input.try_recv().is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_restart_without_a_prior_loss_still_resumes_the_agent() {
+        let (mut app, pane_id, terminal_id, mut input) = app_with_qwen_session(true);
+
+        app.handle_internal_event(crate::events::AppEvent::PaneProgramRestarted { pane_id });
+
+        assert_eq!(
+            input.try_recv().ok().as_deref(),
+            Some(&b"qwen --resume sess-1\r"[..])
+        );
+        assert_eq!(
+            app.state.terminals[&terminal_id].effective_known_agent(),
+            None,
+            "the agent counts as exited until detection sees it again"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_restarted_shell_is_left_alone_without_a_session_or_with_resume_disabled() {
+        let (mut app, pane_id, _, mut input) = app_with_qwen_session(false);
+        app.handle_internal_event(crate::events::AppEvent::PaneProgramRestarted { pane_id });
+        assert!(input.try_recv().is_err(), "resume disabled");
+
+        let mut app = test_app();
+        app.state.workspaces = vec![crate::workspace::Workspace::test_new("plain")];
+        app.state.ensure_test_terminals();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let (runtime, mut input) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        app.terminal_runtimes.insert(terminal_id, runtime);
+        app.handle_internal_event(crate::events::AppEvent::PaneProgramRestarted { pane_id });
+        assert!(input.try_recv().is_err(), "no agent session");
     }
 }

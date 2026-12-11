@@ -114,6 +114,10 @@ pub struct PaneSnapshot {
     /// The `herdr.terminal` label of the core terminal running this pane.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub core_terminal: Option<String>,
+    /// That terminal's program pid at save, 0 when core had lost it; tells a later server
+    /// whether core gave the pane a fresh shell meanwhile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_pid: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -357,6 +361,9 @@ fn capture_tab(
             .and_then(|id| terminal_runtimes.get(id))
             .and_then(|runtime| runtime.core_terminal_key())
             .map(str::to_owned);
+        let core_pid = terminal_id
+            .and_then(|id| terminal_runtimes.get(id))
+            .and_then(|runtime| runtime.core_program_pid());
         let agent_session = terminal.and_then(|terminal| {
             if let Some(authority) = terminal.hook_authority.as_ref() {
                 if let Some(session_ref) = authority.session_ref.as_ref() {
@@ -396,6 +403,7 @@ fn capture_tab(
                 agent_resume,
                 launch_argv,
                 core_terminal,
+                core_pid,
             },
         );
     }
@@ -732,6 +740,7 @@ mod tests {
                 agent_resume: None,
                 launch_argv: None,
                 core_terminal: None,
+                core_pid: None,
             },
         );
         panes.insert(
@@ -745,6 +754,7 @@ mod tests {
                 agent_resume: None,
                 launch_argv: None,
                 core_terminal: None,
+                core_pid: None,
             },
         );
 
@@ -1432,6 +1442,7 @@ mod tests {
                 agent_resume: None,
                 launch_argv: None,
                 core_terminal: None,
+                core_pid: None,
             },
         );
         panes.insert(
@@ -1447,6 +1458,7 @@ mod tests {
                 agent_resume: None,
                 launch_argv: None,
                 core_terminal: None,
+                core_pid: None,
             },
         );
 

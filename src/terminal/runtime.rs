@@ -637,6 +637,10 @@ impl TerminalRuntime {
         self.0.core_terminal_key()
     }
 
+    pub(crate) fn core_program_pid(&self) -> Option<u32> {
+        self.0.core_program_pid()
+    }
+
     pub fn follow_cwd(&self) -> Option<std::path::PathBuf> {
         self.0.follow_cwd()
     }

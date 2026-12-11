@@ -374,7 +374,13 @@ impl App {
             | AppEvent::HookStateReported { pane_id, .. }
             | AppEvent::AgentSessionReported { pane_id, .. }
             | AppEvent::HookAuthorityCleared { pane_id, .. }
-            | AppEvent::HookAgentReleased { pane_id, .. } => Some(*pane_id),
+            | AppEvent::HookAgentReleased { pane_id, .. }
+            | AppEvent::PaneProgramLost { pane_id }
+            | AppEvent::PaneProgramRestarted { pane_id } => Some(*pane_id),
+            _ => None,
+        };
+        let restarted_pane = match &ev {
+            AppEvent::PaneProgramRestarted { pane_id } => Some(*pane_id),
             _ => None,
         };
         let terminal_cwd_reported = matches!(ev, AppEvent::TerminalCwdReported { .. });
@@ -404,6 +410,11 @@ impl App {
         }
         if let Some(pane_id) = detection_pane {
             self.sync_pane_detection_authority(pane_id);
+        }
+        if let Some(pane_id) = restarted_pane {
+            self.resume_agent_after_program_restart(pane_id);
+            // The saved pid must name the new shell, or a later server would resume it again.
+            self.start_background_session_save();
         }
         if terminal_cwd_reported {
             self.request_git_identity_refresh(Instant::now());

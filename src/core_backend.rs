@@ -4,6 +4,10 @@
 //! child. Each pane's attach stream feeds its read callback exactly as PTY
 //! output does; the connection's event subscription is a second source of
 //! pane exit and keeps pids current.
+//!
+//! Terminals are started with `keep`: when core loses the program (holder died,
+//! signal, core restart) the pane stays, refuses input, and reattaches to the
+//! fresh shell core starts in its place.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -55,8 +59,21 @@ const SESSION_LABEL: &str = "herdr.session";
 /// The terminal's own key, saved with its pane so a later server can find it.
 const TERMINAL_LABEL: &str = "herdr.terminal";
 const ADOPT_HISTORY_LINES: u64 = 10_000;
+/// Close reasons that end a kept terminal for good; any other close may be a loss.
+const FINAL_CLOSE_REASONS: &[&str] = &["exited", "killed"];
+pub(crate) const LOST_INPUT_MESSAGE: &str = "terminal lost, waiting for its new shell";
 
 type ReadCallback = Box<dyn FnMut(&[u8]) -> PtyReadResult + Send + 'static>;
+/// Told when core loses the pane's program and when its fresh shell is attached.
+pub(crate) type LifecycleCallback = Box<dyn Fn(CoreLifecycle) + Send + Sync + 'static>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CoreLifecycle {
+    /// The program is gone; the terminal waits for core to start a new shell.
+    Lost,
+    /// A fresh shell replaced the lost program and the pane is attached to it.
+    Restarted { pid: Option<u32> },
+}
 
 pub(crate) fn enabled() -> bool {
     std::env::var_os(BACKEND_ENV_VAR).is_some_and(|value| value == "1")
@@ -264,8 +281,8 @@ impl Connection {
         };
         let data = event.get("data").unwrap_or(&Value::Null);
         match event.get("type").and_then(Value::as_str) {
-            Some("restarted") => pane.set_pid(pid_of(data)),
-            Some("lost") => pane.set_pid(None),
+            Some("restarted") => pane.reattach_later(pid_of(data)),
+            Some("lost") => pane.enter_lost(),
             Some("finished") => pane.finish_after_grace(exit_reason(data), true),
             Some("removed") => pane.finish_after_grace(ChildExitReason::Interrupted, false),
             _ => {}
@@ -290,8 +307,12 @@ impl Connection {
             };
             if terminal.get("state").and_then(Value::as_str) == Some("finished") {
                 pane.finish_after_grace(exit_reason(terminal), true);
-            } else {
-                pane.set_pid(pid_of(terminal));
+                continue;
+            }
+            match pid_of(terminal) {
+                None => pane.enter_lost(),
+                Some(pid) if pane.is_lost() => pane.reattach_later(Some(pid)),
+                Some(pid) => pane.set_pid(Some(pid)),
             }
         }
     }
@@ -392,20 +413,153 @@ fn exit_reason(value: &Value) -> ChildExitReason {
     }
 }
 
-/// One pane's terminal, shared by its I/O handle, its stream handler and event routing.
+/// One pane's terminal, shared by its I/O handle, its stream handlers and event routing.
 struct PaneLife {
     pane_id: u32,
     address: String,
     key: String,
     connection: Arc<Connection>,
     pid: Arc<AtomicU32>,
+    /// False once the pane ended or is being shut down.
     accepting: AtomicBool,
     exit: Mutex<Option<oneshot::Sender<ChildExitReason>>>,
+    /// The current attach stream; None while lost or after the program ended early.
+    stream: Mutex<Option<StreamHandle>>,
+    /// Bumped on every attach, so a replaced stream's close is ignored.
+    generation: AtomicU64,
+    lost: AtomicBool,
+    /// Serializes loss and reattach so lifecycle reports keep their order.
+    transition: Mutex<()>,
+    size: Mutex<(u16, u16)>,
+    on_read: Arc<Mutex<ReadCallback>>,
+    on_lifecycle: LifecycleCallback,
 }
 
 impl PaneLife {
     fn set_pid(&self, pid: Option<u32>) {
         self.pid.store(pid.unwrap_or(0), Ordering::Release);
+    }
+
+    fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Acquire)
+    }
+
+    fn ended(&self) -> bool {
+        lock(&self.exit).is_none()
+    }
+
+    fn current_stream(&self) -> Option<StreamHandle> {
+        lock(&self.stream).clone()
+    }
+
+    /// The program is gone but core keeps the terminal for a new shell.
+    fn enter_lost(&self) {
+        let _transition = lock(&self.transition);
+        if self.ended() || self.lost.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.set_pid(None);
+        lock(&self.stream).take();
+        debug!(
+            pane_id = self.pane_id,
+            address = self.address,
+            "core lost the pane's program"
+        );
+        if self.accepting.load(Ordering::Acquire) {
+            (self.on_lifecycle)(CoreLifecycle::Lost);
+        }
+    }
+
+    /// Attaches to the fresh shell off the event thread, which must stay free to route replies.
+    fn reattach_later(self: &Arc<Self>, pid: Option<u32>) {
+        let pane = Arc::clone(self);
+        let spawned = crate::thread_spawn::spawn_named("herdr-core-reattach", move || {
+            pane.reattach(pid);
+        });
+        if let Err(err) = spawned {
+            warn!(pane_id = self.pane_id, %err, "cannot reattach restarted core terminal");
+        }
+    }
+
+    fn reattach(self: &Arc<Self>, pid: Option<u32>) {
+        self.enter_lost();
+        let _transition = lock(&self.transition);
+        if self.ended() || !self.is_lost() || !self.accepting.load(Ordering::Acquire) {
+            return;
+        }
+        let (cols, rows) = *lock(&self.size);
+        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let attach = self.connection.client.attach(
+            json!({"terminal": self.address, "cols": cols, "rows": rows}),
+            stream_handler(Arc::clone(self), generation),
+        );
+        let (reply, stream) = match attach {
+            Ok(attached) => attached,
+            Err(err) => {
+                // Lost again before the attach landed; the next `restarted` retries.
+                debug!(pane_id = self.pane_id, address = self.address, %err,
+                       "cannot attach to restarted core terminal");
+                return;
+            }
+        };
+        let pid = reply.get("terminal").and_then(pid_of).or(pid);
+        *lock(&self.stream) = Some(stream);
+        self.set_pid(pid);
+        self.lost.store(false, Ordering::Release);
+        debug!(
+            pane_id = self.pane_id,
+            address = self.address,
+            ?pid,
+            "attached to the restarted core terminal"
+        );
+        (self.on_lifecycle)(CoreLifecycle::Restarted { pid });
+    }
+
+    /// A stream closed for a reason that may be loss: core's record decides.
+    fn confirm_close(self: &Arc<Self>, generation: u64, close: Value) {
+        let fallback = exit_reason(&close);
+        let pane = Arc::clone(self);
+        let spawned = crate::thread_spawn::spawn_named("herdr-core-close", move || {
+            // The `lost` or `finished` event normally follows the close at once.
+            let deadline = Instant::now() + EVENT_EXIT_GRACE;
+            while Instant::now() < deadline {
+                if pane.ended() || pane.is_lost() || pane.stale(generation) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if pane.ended() || pane.is_lost() || pane.stale(generation) {
+                return;
+            }
+            match pane.connection.client.call_with_timeout(
+                "terminal.get",
+                json!({"terminal": pane.address}),
+                SHUTDOWN_TIMEOUT,
+            ) {
+                Ok(record) if record.get("state").and_then(Value::as_str) == Some("finished") => {
+                    pane.finish(exit_reason(&record), true);
+                }
+                Ok(record) if record.get("keep").and_then(Value::as_bool) == Some(true) => {
+                    match pid_of(&record) {
+                        None => pane.enter_lost(),
+                        Some(pid) => pane.reattach(Some(pid)),
+                    }
+                }
+                Ok(_) => pane.finish(exit_reason(&close), true),
+                Err(err) => {
+                    debug!(pane_id = pane.pane_id, %err, "cannot read core terminal after close");
+                    pane.finish(ChildExitReason::Interrupted, false);
+                }
+            }
+        });
+        if let Err(err) = spawned {
+            debug!(pane_id = self.pane_id, %err, "reporting core close without confirmation");
+            self.finish(fallback, true);
+        }
+    }
+
+    fn stale(&self, generation: u64) -> bool {
+        self.generation.load(Ordering::Acquire) != generation
     }
 
     /// Reports the exit once; later reports from other sources are ignored.
@@ -455,8 +609,6 @@ pub(crate) struct CoreTerminal {
 #[derive(Clone)]
 pub(crate) struct CoreIoHandle {
     life: Arc<PaneLife>,
-    /// None when the program ended before a stream could open.
-    stream: Option<StreamHandle>,
 }
 
 impl CoreIoHandle {
@@ -473,10 +625,26 @@ impl CoreIoHandle {
         }
     }
 
-    fn open_stream(&self) -> Option<&StreamHandle> {
-        self.stream
-            .as_ref()
+    fn open_stream(&self) -> Option<StreamHandle> {
+        self.life
+            .current_stream()
             .filter(|_| self.life.accepting.load(Ordering::Acquire))
+    }
+
+    /// Whether core lost the program and the pane waits for its new shell.
+    pub(crate) fn is_lost(&self) -> bool {
+        self.life.is_lost()
+    }
+
+    /// Refuses input up front while the pane waits for a new shell.
+    pub(crate) fn validate_input(&self) -> io::Result<()> {
+        if self.is_lost() && !self.life.ended() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                LOST_INPUT_MESSAGE,
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn try_write_user_input(
@@ -498,9 +666,9 @@ impl CoreIoHandle {
         enter: Bytes,
         delay: Duration,
     ) -> io::Result<std_mpsc::Receiver<io::Result<()>>> {
+        self.validate_input()?;
         let stream = self
             .open_stream()
-            .cloned()
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "core terminal closed"))?;
         let (reply_tx, reply_rx) = std_mpsc::channel();
         crate::thread_spawn::spawn_named("herdr-core-submit", move || {
@@ -517,13 +685,14 @@ impl CoreIoHandle {
         let Some(bytes) = response().filter(|bytes| !bytes.is_empty()) else {
             return;
         };
-        if let Some(stream) = &self.stream {
+        if let Some(stream) = self.life.current_stream() {
             let _ = stream.send_automatic_input(&bytes);
         }
     }
 
     pub(crate) fn resize(&self, rows: u16, cols: u16, terminal_responses: Vec<Bytes>) {
-        let Some(stream) = &self.stream else {
+        *lock(&self.life.size) = (cols.max(1), rows.max(1));
+        let Some(stream) = self.life.current_stream() else {
             return;
         };
         let _ = stream.resize(cols, rows);
@@ -553,11 +722,11 @@ impl CoreIoHandle {
     }
 }
 
-fn stream_handler(life: Arc<PaneLife>, on_read: Arc<Mutex<ReadCallback>>) -> StreamHandler {
+fn stream_handler(life: Arc<PaneLife>, generation: u64) -> StreamHandler {
     Box::new(move |stream, event| match event {
         StreamEvent::Data(bytes) => {
             let result = {
-                let mut on_read = lock(&on_read);
+                let mut on_read = lock(&life.on_read);
                 (*on_read)(bytes)
             };
             for response in result.terminal_responses {
@@ -568,8 +737,16 @@ fn stream_handler(life: Arc<PaneLife>, on_read: Arc<Mutex<ReadCallback>>) -> Str
             }
         }
         StreamEvent::Closed(reason) => {
-            let lost = reason.get("reason").and_then(Value::as_str) == Some(CONNECTION_LOST);
-            life.finish(exit_reason(&reason), !lost);
+            if life.stale(generation) {
+                return;
+            }
+            match reason.get("reason").and_then(Value::as_str) {
+                Some(CONNECTION_LOST) => life.finish(exit_reason(&reason), false),
+                Some(final_reason) if FINAL_CLOSE_REASONS.contains(&final_reason) => {
+                    life.finish(exit_reason(&reason), true);
+                }
+                _ => life.confirm_close(generation, reason.clone()),
+            }
         }
         StreamEvent::Resize { .. } | StreamEvent::SizeControl { .. } => {}
     })
@@ -634,6 +811,7 @@ struct AttachPlan {
     initial_pid: Option<u32>,
     history: u64,
     adopted: bool,
+    saved_pid: Option<u32>,
 }
 
 /// Runs the pane's program in a new core terminal and attaches to it.
@@ -645,6 +823,7 @@ pub(crate) fn spawn(
     request: RunRequest,
     pid: Arc<AtomicU32>,
     on_read: ReadCallback,
+    on_lifecycle: LifecycleCallback,
 ) -> io::Result<CoreTerminal> {
     let connection = connection()?;
     let (cols, rows) = (cols.max(1), rows.max(1));
@@ -655,6 +834,7 @@ pub(crate) fn spawn(
         "size": {"cols": cols, "rows": rows},
         "no_parent": true,
         "no_notify": true,
+        "keep": true,
         "labels": {SESSION_LABEL: session_label(), TERMINAL_LABEL: key},
     });
     if let Some(cwd) = request.cwd {
@@ -675,11 +855,13 @@ pub(crate) fn spawn(
         initial_pid: pid_of(&terminal),
         history: 0,
         adopted: false,
+        saved_pid: None,
     };
-    attach(&connection, plan, pid, on_read)
+    attach(&connection, plan, pid, on_read, on_lifecycle)
 }
 
 /// Attaches to a live terminal a previous server left running, showing its screen and history.
+/// A terminal core lost meanwhile is adopted waiting for its new shell.
 pub(crate) fn adopt(
     pane_id: u32,
     rows: u16,
@@ -687,6 +869,7 @@ pub(crate) fn adopt(
     terminal: &SessionTerminal,
     pid: Arc<AtomicU32>,
     on_read: ReadCallback,
+    on_lifecycle: LifecycleCallback,
 ) -> io::Result<CoreTerminal> {
     let connection = connection()?;
     let plan = AttachPlan {
@@ -698,8 +881,9 @@ pub(crate) fn adopt(
         initial_pid: terminal.pid,
         history: ADOPT_HISTORY_LINES,
         adopted: true,
+        saved_pid: terminal.saved_pid,
     };
-    attach(&connection, plan, pid, on_read)
+    attach(&connection, plan, pid, on_read, on_lifecycle)
 }
 
 fn attach(
@@ -707,6 +891,7 @@ fn attach(
     plan: AttachPlan,
     pid: Arc<AtomicU32>,
     on_read: ReadCallback,
+    on_lifecycle: LifecycleCallback,
 ) -> io::Result<CoreTerminal> {
     let AttachPlan {
         pane_id,
@@ -717,6 +902,7 @@ fn attach(
         initial_pid,
         history,
         adopted,
+        saved_pid,
     } = plan;
     let (exit_tx, exit_rx) = oneshot::channel();
     let life = Arc::new(PaneLife {
@@ -727,30 +913,52 @@ fn attach(
         pid,
         accepting: AtomicBool::new(true),
         exit: Mutex::new(Some(exit_tx)),
+        stream: Mutex::new(None),
+        generation: AtomicU64::new(0),
+        lost: AtomicBool::new(false),
+        transition: Mutex::new(()),
+        size: Mutex::new((cols, rows)),
+        on_read: Arc::new(Mutex::new(on_read)),
+        on_lifecycle,
     });
     life.set_pid(initial_pid);
-    let on_read = Arc::new(Mutex::new(on_read));
 
     let mut attach_params = json!({"terminal": address, "cols": cols, "rows": rows});
     if history > 0 {
         attach_params["history"] = json!(history);
     }
-    let attach = connection.client.attach(
-        attach_params,
-        stream_handler(Arc::clone(&life), Arc::clone(&on_read)),
-    );
-    let stream = match attach {
+    // Registered first so a `lost` or `restarted` during the attach reaches this pane; the
+    // transition lock holds those back until the attach outcome is recorded.
+    let transition = lock(&life.transition);
+    connection.register(&life);
+    let attach = connection
+        .client
+        .attach(attach_params, stream_handler(Arc::clone(&life), 0));
+    let attached = match attach {
         Ok((reply, stream)) => {
-            if adopted {
-                if let Some(pid) = reply.get("terminal").and_then(pid_of) {
-                    life.set_pid(Some(pid));
-                }
+            let pid = reply.get("terminal").and_then(pid_of);
+            if adopted && pid.is_some() {
+                life.set_pid(pid);
             }
-            connection.register(&life);
-            Some(stream)
+            *lock(&life.stream) = Some(stream);
+            // Decided from the attach reply: core may have restarted it since it was listed.
+            if adopted && restarted_since_save(saved_pid, pid) {
+                announce_restart(&life);
+            }
+            true
+        }
+        // Core lost this program while no server was attached; its new shell comes later.
+        Err(attach_err) if adopted && error_kind(&attach_err) == Some("unavailable") => {
+            debug!(pane_id, address, %attach_err, "adopting a lost core terminal");
+            life.lost.store(true, Ordering::Release);
+            life.set_pid(None);
+            false
         }
         // A re-adopted terminal that cannot be attached is left for the caller to replace.
-        Err(attach_err) if adopted => return Err(attach_err),
+        Err(attach_err) if adopted => {
+            connection.unregister(&life);
+            return Err(attach_err);
+        }
         Err(attach_err) => {
             // A program that exits at once leaves no stream; show what it printed.
             let read = connection
@@ -759,18 +967,22 @@ fn attach(
                     "terminal.read",
                     json!({"terminal": address, "lines": EARLY_EXIT_READ_LINES}),
                 )
-                .map_err(|_| attach_err)?;
+                .map_err(|_| {
+                    connection.unregister(&life);
+                    attach_err
+                })?;
             if let Some(text) = read.get("text").and_then(Value::as_str) {
                 if !text.is_empty() {
-                    let mut on_read = lock(&on_read);
+                    let mut on_read = lock(&life.on_read);
                     let _ = (*on_read)(format!("{}\r\n", text.replace('\n', "\r\n")).as_bytes());
                 }
             }
             connection.call_terminal("terminal.rm", &address);
             life.finish(ChildExitReason::Exited, false);
-            None
+            false
         }
     };
+    drop(transition);
 
     let pid = match life.pid.load(Ordering::Acquire) {
         0 => None,
@@ -783,14 +995,29 @@ fn attach(
         ?pid,
         adopted,
         session = connection.target.session,
-        attached = stream.is_some(),
+        attached,
+        lost = life.is_lost(),
         "pane running on herdr-core"
     );
     Ok(CoreTerminal {
-        handle: CoreIoHandle { life, stream },
+        handle: CoreIoHandle { life },
         pid,
         exit: exit_rx,
     })
+}
+
+/// Reports a restart found at adoption from a thread: the caller may be inside the async runtime.
+fn announce_restart(life: &Arc<PaneLife>) {
+    let pane = Arc::clone(life);
+    let spawned = crate::thread_spawn::spawn_named("herdr-core-restarted", move || {
+        let pid = pane.pid.load(Ordering::Acquire);
+        (pane.on_lifecycle)(CoreLifecycle::Restarted {
+            pid: (pid != 0).then_some(pid),
+        });
+    });
+    if let Err(err) = spawned {
+        warn!(pane_id = life.pane_id, %err, "cannot report a restarted core terminal");
+    }
 }
 
 /// A core terminal labelled for this herdr session.
@@ -800,6 +1027,21 @@ pub(crate) struct SessionTerminal {
     pub key: String,
     pub pid: Option<u32>,
     pub live: bool,
+    /// The program pid its pane saved, 0 when core had lost it then.
+    pub saved_pid: Option<u32>,
+}
+
+impl SessionTerminal {
+    pub(crate) fn with_saved_pid(mut self, saved_pid: Option<u32>) -> Self {
+        self.saved_pid = saved_pid;
+        self
+    }
+}
+
+/// Whether a re-adopted terminal runs a fresh shell core started after its pane was saved.
+/// No saved pid (an older session file) means unknown, which never resumes.
+fn restarted_since_save(saved: Option<u32>, current: Option<u32>) -> bool {
+    matches!((saved, current), (Some(saved), Some(current)) if saved != current)
 }
 
 /// Every terminal, live or finished, that carries this herdr session's label.
@@ -826,6 +1068,7 @@ pub(crate) fn session_terminals() -> io::Result<Vec<SessionTerminal>> {
                     .to_owned(),
                 pid: pid_of(terminal),
                 live: terminal.get("state").and_then(Value::as_str) != Some("finished"),
+                saved_pid: None,
             })
         })
         .collect())
@@ -879,6 +1122,7 @@ mod tests {
         terminal: CoreTerminal,
         output: std_mpsc::Receiver<Vec<u8>>,
         pid: Arc<AtomicU32>,
+        lifecycle: std_mpsc::Receiver<CoreLifecycle>,
     }
 
     impl Pane {
@@ -914,6 +1158,12 @@ mod tests {
             }
         }
 
+        fn next_lifecycle(&self) -> CoreLifecycle {
+            self.lifecycle
+                .recv_timeout(WAIT)
+                .expect("a lifecycle report")
+        }
+
         fn exit_reported_within(&mut self, wait: Duration) -> bool {
             std::thread::sleep(wait);
             !matches!(
@@ -934,6 +1184,8 @@ mod tests {
         let mut cmd = CommandBuilder::new("sh");
         cmd.args(["-c", script]);
         let pid = Arc::new(AtomicU32::new(0));
+        let (lifecycle_tx, lifecycle) = std_mpsc::channel();
+        let lifecycle_tx = Mutex::new(lifecycle_tx);
         let terminal = spawn(
             7,
             24,
@@ -941,12 +1193,16 @@ mod tests {
             RunRequest::from_command(&cmd),
             Arc::clone(&pid),
             on_read,
+            Box::new(move |report| {
+                let _ = lock(&lifecycle_tx).send(report);
+            }),
         )
         .expect("core terminal");
         Pane {
             terminal,
             output,
             pid,
+            lifecycle,
         }
     }
 
@@ -987,11 +1243,12 @@ mod tests {
         assert_eq!(pane.pid.load(Ordering::Acquire), pid);
 
         let life = Arc::clone(pane.life());
-        let restarted =
-            json!({"type": "restarted", "terminal": life.address, "data": {"pid": 4242}});
-        life.connection.on_event(&restarted);
-        assert_eq!(pane.terminal.handle.pid(), Some(4242));
-        assert_eq!(pane.pid.load(Ordering::Acquire), 4242);
+        let record = life
+            .connection
+            .client
+            .call("terminal.get", json!({"terminal": life.address}))
+            .expect("terminal record");
+        assert_eq!(record["keep"], json!(true), "panes start kept");
 
         pane.terminal.handle.shutdown();
         assert_eq!(pane.wait_for_exit(), ChildExitReason::Interrupted);
@@ -1062,5 +1319,108 @@ mod tests {
         next.terminal.handle.shutdown();
         assert_eq!(next.wait_for_exit(), ChildExitReason::Interrupted);
         wait_until_removed(&fresh, &next.life().address);
+    }
+
+    #[test]
+    fn a_restart_counts_only_with_a_saved_pid_that_differs_from_the_current_one() {
+        assert!(!restarted_since_save(None, Some(20)), "older session file");
+        assert!(!restarted_since_save(Some(20), Some(20)), "never stopped");
+        assert!(
+            !restarted_since_save(Some(20), None),
+            "still waiting for a shell"
+        );
+        assert!(restarted_since_save(Some(20), Some(30)));
+        assert!(restarted_since_save(Some(0), Some(30)), "lost when saved");
+    }
+
+    #[test]
+    fn lost_and_restarted_events_refuse_input_then_reattach_to_the_new_shell() {
+        if !enabled() {
+            return;
+        }
+        let _serial = lock(&SERIAL);
+        let mut pane = run("echo kept-ready; exec cat");
+        pane.wait_for_output("kept-ready");
+        let pid = pane.terminal.pid.expect("pid");
+        let life = Arc::clone(pane.life());
+
+        life.connection
+            .on_event(&json!({"type": "lost", "terminal": life.address, "data": {}}));
+        assert_eq!(pane.next_lifecycle(), CoreLifecycle::Lost);
+        assert_eq!(pane.terminal.handle.pid(), None);
+        assert!(pane.terminal.handle.is_lost());
+        assert!(pane
+            .terminal
+            .handle
+            .try_write_user_input(Bytes::from_static(b"x"))
+            .is_err());
+        let refused = pane.terminal.handle.validate_input().expect_err("refused");
+        assert_eq!(refused.to_string(), LOST_INPUT_MESSAGE);
+        assert!(!pane.exit_reported_within(Duration::from_millis(100)));
+
+        // The program never really went away, so the reattach finds the same one.
+        life.connection.on_event(
+            &json!({"type": "restarted", "terminal": life.address, "data": {"pid": 4242}}),
+        );
+        assert_eq!(
+            pane.next_lifecycle(),
+            CoreLifecycle::Restarted { pid: Some(pid) }
+        );
+        assert!(!pane.terminal.handle.is_lost());
+        assert_eq!(pane.pid.load(Ordering::Acquire), pid);
+        pane.terminal
+            .handle
+            .try_write_user_input(Bytes::from_static(b"after-restart\n"))
+            .expect("input reaches the reattached stream");
+        pane.wait_for_output("after-restart");
+
+        pane.terminal.handle.shutdown();
+        assert_eq!(pane.wait_for_exit(), ChildExitReason::Interrupted);
+        wait_until_removed(&life.connection, &life.address);
+    }
+
+    #[test]
+    fn a_program_killed_by_a_signal_is_lost_and_comes_back_as_a_new_shell() {
+        if !enabled() {
+            return;
+        }
+        let _serial = lock(&SERIAL);
+        let mut pane = run("echo doomed; exec sleep 300");
+        pane.wait_for_output("doomed");
+        let pid = pane.terminal.pid.expect("pid");
+        let life = Arc::clone(pane.life());
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        }
+        assert_eq!(pane.next_lifecycle(), CoreLifecycle::Lost);
+        let CoreLifecycle::Restarted { pid: Some(new_pid) } = pane.next_lifecycle() else {
+            panic!("restarted without a pid");
+        };
+        assert_ne!(new_pid, pid);
+        assert_eq!(pane.terminal.handle.pid(), Some(new_pid));
+        pane.terminal
+            .handle
+            .try_write_user_input(Bytes::from_static(b"echo new-shell-$((6*7))\n"))
+            .expect("input reaches the new shell");
+        pane.wait_for_output("new-shell-42");
+        assert!(!pane.exit_reported_within(Duration::from_millis(100)));
+
+        pane.terminal.handle.shutdown();
+        assert_eq!(pane.wait_for_exit(), ChildExitReason::Interrupted);
+        wait_until_removed(&life.connection, &life.address);
+    }
+
+    #[test]
+    fn a_kept_program_that_exits_with_a_code_still_ends_the_pane() {
+        if !enabled() {
+            return;
+        }
+        let _serial = lock(&SERIAL);
+        let mut pane = run("echo leaving; sleep 0.3; exit 3");
+        pane.wait_for_output("leaving");
+        let life = Arc::clone(pane.life());
+        assert_eq!(pane.wait_for_exit(), ChildExitReason::Exited);
+        wait_until_removed(&life.connection, &life.address);
+        assert!(pane.lifecycle.try_recv().is_err(), "no loss for an exit");
     }
 }

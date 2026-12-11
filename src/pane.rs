@@ -1852,6 +1852,29 @@ fn wait_for_processes_to_exit(
     }
 }
 
+/// Forwards core's loss and restart of a pane's program to the app.
+#[cfg(unix)]
+fn core_lifecycle_reporter(
+    pane_id: PaneId,
+    events: mpsc::Sender<AppEvent>,
+) -> crate::core_backend::LifecycleCallback {
+    Box::new(move |lifecycle| {
+        let event = match lifecycle {
+            crate::core_backend::CoreLifecycle::Lost => AppEvent::PaneProgramLost { pane_id },
+            crate::core_backend::CoreLifecycle::Restarted { pid } => {
+                if let Some(pid) = pid {
+                    crate::logging::pane_spawned(pane_id.raw(), pid);
+                }
+                AppEvent::PaneProgramRestarted { pane_id }
+            }
+        };
+        // Called from core client threads, never from inside the async runtime.
+        if let Err(err) = events.blocking_send(event) {
+            warn!(pane = pane_id.raw(), %err, "failed to report core program lifecycle");
+        }
+    })
+}
+
 fn shutdown_pane_processes(
     pane_id: PaneId,
     child_pid: u32,
@@ -3045,6 +3068,7 @@ impl PaneRuntime {
             match core_request {
                 #[cfg(unix)]
                 Some(request) => {
+                    let on_lifecycle = core_lifecycle_reporter(pane_id, core_exit_events.clone());
                     let core = match initial_state.core_adopt {
                         Some(terminal) => crate::core_backend::adopt(
                             pane_id.raw(),
@@ -3053,6 +3077,7 @@ impl PaneRuntime {
                             terminal,
                             core_child_pid.clone(),
                             on_read,
+                            on_lifecycle,
                         ),
                         None => crate::core_backend::spawn(
                             pane_id.raw(),
@@ -3061,6 +3086,7 @@ impl PaneRuntime {
                             request,
                             core_child_pid.clone(),
                             on_read,
+                            on_lifecycle,
                         ),
                     }
                     .inspect_err(
@@ -3961,9 +3987,9 @@ impl PaneRuntime {
             #[cfg(unix)]
             PaneRuntimeIo::Actor(actor) => actor.validate_input_submission(bytes),
             #[cfg(unix)]
-            PaneRuntimeIo::Core(_) => {
+            PaneRuntimeIo::Core(core) => {
                 let _ = bytes;
-                Ok(())
+                core.validate_input()
             }
             #[cfg(windows)]
             PaneRuntimeIo::Actor(_) => {
@@ -4109,6 +4135,15 @@ impl PaneRuntime {
         match &self.io {
             #[cfg(unix)]
             PaneRuntimeIo::Core(core) => Some(core.key()),
+            _ => None,
+        }
+    }
+
+    /// The core terminal's program pid, 0 while core has lost it; None off the core backend.
+    pub(crate) fn core_program_pid(&self) -> Option<u32> {
+        match &self.io {
+            #[cfg(unix)]
+            PaneRuntimeIo::Core(core) => Some(core.pid().unwrap_or(0)),
             _ => None,
         }
     }

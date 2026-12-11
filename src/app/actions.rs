@@ -1396,6 +1396,14 @@ impl AppState {
                 Vec::new()
             }
             AppEvent::WorktreeRuntimeRestoreFailed { .. } => Vec::new(),
+            // A restart can be the first news of a loss, as after re-adopting a lost terminal.
+            AppEvent::PaneProgramLost { pane_id } | AppEvent::PaneProgramRestarted { pane_id } => {
+                self.update_terminal_state(pane_id, |terminal| {
+                    Some(terminal.mark_program_lost_at(Instant::now()))
+                })
+                .into_iter()
+                .collect()
+            }
             AppEvent::UpdateReady {
                 version,
                 install_command,

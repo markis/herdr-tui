@@ -502,6 +502,57 @@ impl TerminalState {
         self.set_program_status_at(None, observed_at)
     }
 
+    /// The pane's program is gone but the pane stays: its agent counts as exited, while the
+    /// session reference and reported resume command survive for the program's return.
+    pub fn mark_program_lost_at(&mut self, now: Instant) -> TerminalStateMutation {
+        let previous_session = self.current_session_identity_for_persistence();
+        let session = self.lost_program_session();
+        let resume = self.reported_resume.clone();
+        let agent = self.effective_known_agent().or(self.detected_agent);
+        let mut mutation = self.set_detected_state_with_screen_signals_at(
+            agent,
+            AgentState::Unknown,
+            false,
+            false,
+            false,
+            true,
+            now,
+        );
+        if self.current_session_identity_for_persistence().is_none() {
+            self.persisted_agent_session = session;
+        }
+        if self.reported_resume.is_none() {
+            self.set_reported_resume(resume);
+        }
+        mutation.session_ref_changed =
+            previous_session != self.current_session_identity_for_persistence();
+        mutation
+    }
+
+    fn lost_program_session(&self) -> Option<crate::agent_resume::PersistedAgentSession> {
+        let from_authority = self.hook_authority.as_ref().and_then(|authority| {
+            Some(crate::agent_resume::PersistedAgentSession {
+                source: authority.source.clone(),
+                agent: authority.agent_label.clone(),
+                session_ref: authority.session_ref.clone()?,
+            })
+        });
+        from_authority.or_else(|| self.persisted_agent_session.clone())
+    }
+
+    /// The command that resumes this pane's agent in a fresh shell, as session restore runs it.
+    pub fn agent_resume_plan(&self) -> Option<crate::agent_resume::AgentResumePlan> {
+        if let Some(resume) = self
+            .reported_resume
+            .as_ref()
+            .filter(|resume| crate::agent_resume::validate_resume_argv(&resume.argv).is_ok())
+        {
+            return Some(resume.plan(&self.cwd));
+        }
+        let session = self.lost_program_session()?;
+        crate::agent_resume::plan(&session.source, &session.agent, &session.session_ref)
+    }
+
     pub fn set_detected_state_with_screen_signals_at(
         &mut self,
         agent: Option<Agent>,
