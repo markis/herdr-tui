@@ -27,6 +27,11 @@ impl TerminalRuntime {
     }
 
     #[cfg(unix)]
+    pub fn detach_from_core(self) {
+        self.0.detach_from_core()
+    }
+
+    #[cfg(unix)]
     pub fn preserve_for_handoff(self) {
         self.0.preserve_for_handoff()
     }

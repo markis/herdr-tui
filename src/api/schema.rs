@@ -146,6 +146,7 @@ operations::define_operations! {
     PluginPaneFocus(PluginPaneFocusParams) => "plugin.pane.focus", true, false;
     PluginPaneClose(PluginPaneCloseParams) => "plugin.pane.close", true, false;
     LayoutImport(EmptyParams) => "layout.import", true, false;
+    ServerDetach(EmptyParams) => "server.detach", false, false;
 }
 
 #[cfg(test)]

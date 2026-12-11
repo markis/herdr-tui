@@ -2393,6 +2393,21 @@ impl PaneRuntime {
         self.io.duplicate_handoff_fd()
     }
 
+    /// Stops viewing a core terminal and leaves its program running for a later server.
+    /// Other runtimes are dropped, which ends their programs as usual.
+    #[cfg(unix)]
+    pub fn detach_from_core(mut self) {
+        let PaneRuntimeIo::Core(core) = &self.io else {
+            return;
+        };
+        core.detach();
+        if let Some(handle) = self.detect_handle.take() {
+            handle.abort();
+        }
+        self.compression.abort();
+        self.preserve_processes_on_drop = true;
+    }
+
     #[cfg(unix)]
     pub fn preserve_for_handoff(mut self) {
         if let Err(err) = self.io.release_after_commit() {

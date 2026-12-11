@@ -162,6 +162,14 @@ impl App {
         }
         self.save_session_now();
     }
+
+    /// Lets go of every core terminal without killing it, so the next server re-adopts it.
+    pub(crate) fn detach_core_terminals(&mut self) {
+        #[cfg(unix)]
+        for (_, runtime) in self.terminal_runtimes.drain_for_handoff() {
+            runtime.detach_from_core();
+        }
+    }
 }
 
 fn run_session_save_job(

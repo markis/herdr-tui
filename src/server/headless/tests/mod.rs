@@ -129,6 +129,7 @@ fn test_headless_server_with_event_hub(event_hub: api::EventHub) -> HeadlessServ
         headless_size,
         effective_size: headless_size,
         shutting_down: false,
+        detaching: false,
         host_shutdown_requested: Arc::new(AtomicBool::new(false)),
         host_shutdown_intent: Default::default(),
         host_shutdown_probe: crate::platform::host_shutdown_in_progress,
@@ -328,6 +329,53 @@ fn headless_api_request_drains_all_pending_internal_events_before_reading_state(
         Some(expected_version.as_str())
     );
     assert!(server.app.event_rx.try_recv().is_err());
+}
+
+fn next_shutdown_reason(control_rx: &std::sync::mpsc::Receiver<Vec<u8>>) -> Option<String> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        let bytes = control_rx.recv_timeout(remaining).ok()?;
+        if let ServerMessage::ServerShutdown { reason } = read_server_message(bytes) {
+            return reason;
+        }
+    }
+    None
+}
+
+#[test]
+fn detach_shutdown_tells_clients_programs_keep_running() {
+    let (mut server, control_rx) = window_title_test_server();
+    server
+        .server_stop
+        .request(ShutdownReason::ApiDetach { caller: None });
+
+    server.initiate_shutdown();
+
+    assert!(server.detaching);
+    assert!(server.app.state.should_quit);
+    assert_eq!(
+        next_shutdown_reason(&control_rx).as_deref(),
+        Some("server detached; pane programs keep running")
+    );
+}
+
+#[test]
+fn stop_shutdown_is_not_a_detach() {
+    let (mut server, control_rx) = window_title_test_server();
+    server
+        .server_stop
+        .request(ShutdownReason::ApiStop { caller: None });
+    server
+        .server_stop
+        .request(ShutdownReason::ApiDetach { caller: None });
+
+    server.initiate_shutdown();
+
+    assert!(!server.detaching);
+    assert_eq!(
+        next_shutdown_reason(&control_rx).as_deref(),
+        Some("server is shutting down")
+    );
 }
 
 fn window_title_test_server() -> (HeadlessServer, std::sync::mpsc::Receiver<Vec<u8>>) {

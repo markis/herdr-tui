@@ -233,6 +233,21 @@ fn request_round_trips_for_server_reload_config() {
 }
 
 #[test]
+fn request_round_trips_for_server_detach() {
+    let req = Request {
+        id: "req_detach".into(),
+        method: Method::ServerDetach(EmptyParams::default()),
+    };
+    let json = serde_json::to_value(&req).unwrap();
+    assert_eq!(json["method"], "server.detach");
+    let parsed: Request = serde_json::from_value(json).unwrap();
+    assert_eq!(parsed, req);
+    let operation = parsed.method.operation();
+    assert!(!operation.changes_ui);
+    assert!(!operation.client_shell);
+}
+
+#[test]
 fn request_round_trips_for_server_reload_agent_manifests() {
     let request = Request {
         id: "req_reload_agent_manifests".into(),

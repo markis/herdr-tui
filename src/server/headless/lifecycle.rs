@@ -311,14 +311,17 @@ impl HeadlessServer {
                 .take_reason()
                 .unwrap_or(ShutdownReason::Unknown)
         };
-        info!(%reason, "server shutdown initiated");
+        self.detaching = matches!(reason, ShutdownReason::ApiDetach { .. });
+        info!(%reason, detach = self.detaching, "server shutdown initiated");
         self.shutting_down = true;
-        // Shared panes end with the server as native panes do; the document is left as it is.
-        self.app.kill_shared_layout_terminals();
+        if !self.detaching {
+            // Shared panes end with the server as native panes do; the document is left as it is.
+            self.app.kill_shared_layout_terminals();
+        }
 
         // Clear client-local host graphics, then send ServerShutdown to all connected clients.
         let shutdown_msg = ServerMessage::ServerShutdown {
-            reason: Some("server is shutting down".to_owned()),
+            reason: Some(self.shutdown_message().to_owned()),
         };
         self.send_to_all_clients(shutdown_msg);
 
@@ -341,7 +344,7 @@ impl HeadlessServer {
         // Send ServerShutdown to all remaining clients.
         if !self.clients.is_empty() {
             let shutdown_msg = ServerMessage::ServerShutdown {
-                reason: Some("server is shutting down".to_owned()),
+                reason: Some(self.shutdown_message().to_owned()),
             };
             self.send_to_all_clients(shutdown_msg);
 
@@ -364,6 +367,14 @@ impl HeadlessServer {
         self.cleanup_sockets()?;
 
         Ok(())
+    }
+
+    fn shutdown_message(&self) -> &'static str {
+        if self.detaching {
+            "server detached; pane programs keep running"
+        } else {
+            "server is shutting down"
+        }
     }
 
     /// Removes socket files created by the server.
