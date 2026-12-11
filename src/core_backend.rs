@@ -416,6 +416,7 @@ impl Connection {
         if let Some(watch) = doc_watch() {
             watch.mark(true);
         }
+        mark_terminals_changed();
         debug!(
             session = connection.target.session,
             "connected to herdr-core"
@@ -449,6 +450,7 @@ impl Connection {
             on_doc_event(event);
             return;
         }
+        mark_terminals_changed();
         let Some(pane) = event
             .get("terminal")
             .and_then(Value::as_str)
@@ -472,6 +474,7 @@ impl Connection {
         if let Some(watch) = doc_watch() {
             watch.mark(false);
         }
+        mark_terminals_changed();
         let terminals = snapshot
             .get("terminals")
             .and_then(Value::as_array)
@@ -1450,6 +1453,75 @@ impl DocWatch {
     }
 }
 
+/// Wakes the reader of the core's terminal list when a terminal may have changed.
+pub(crate) struct TerminalWatch {
+    dirty: Mutex<bool>,
+    wake: Condvar,
+}
+
+static TERMINAL_WATCH: Mutex<Option<Arc<TerminalWatch>>> = Mutex::new(None);
+
+/// Starts routing the local core's terminal events to the returned watch.
+pub(crate) fn watch_terminals() -> Arc<TerminalWatch> {
+    let watch = Arc::new(TerminalWatch {
+        dirty: Mutex::new(true),
+        wake: Condvar::new(),
+    });
+    *lock(&TERMINAL_WATCH) = Some(Arc::clone(&watch));
+    watch
+}
+
+fn mark_terminals_changed() {
+    if let Some(watch) = lock(&TERMINAL_WATCH).clone() {
+        *lock(&watch.dirty) = true;
+        watch.wake.notify_all();
+    }
+}
+
+impl TerminalWatch {
+    /// Waits up to `timeout` for a change; returns whether one came.
+    pub(crate) fn wait(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut dirty = lock(&self.dirty);
+        while !*dirty {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            dirty = self
+                .wake
+                .wait_timeout(dirty, left)
+                .map(|(guard, _)| guard)
+                .unwrap_or_else(|poisoned| poisoned.into_inner().0);
+        }
+        std::mem::take(&mut *dirty)
+    }
+}
+
+/// The local core's live terminals, each as core describes it.
+pub(crate) fn list_live_terminals() -> io::Result<Vec<Value>> {
+    let connection = connection()?;
+    let listed = connection.client.call("terminal.list", json!({}))?;
+    Ok(listed
+        .get("terminals")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default())
+}
+
+/// Addresses this server is attached to now, as panes or popups.
+pub(crate) fn attached_addresses() -> HashSet<String> {
+    lock(&CONNECTION)
+        .as_ref()
+        .map(|connection| lock(&connection.panes).keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// The `herdr.session` label this server gives its terminals.
+pub(crate) fn own_session_label() -> String {
+    session_label()
+}
+
 /// Reads a document of the local core: its value (null when unwritten) and version.
 pub(crate) fn doc_get(name: &str) -> io::Result<(Value, u64)> {
     let connection = connection()?;
@@ -1532,6 +1604,16 @@ pub(crate) fn label_shared_terminal(
     connection.client.call(
         "terminal.label",
         json!({"terminal": address, "labels": labels}),
+    )?;
+    Ok(())
+}
+
+/// Labels a terminal placed from the unplaced list with herdr-app's space and tab only.
+pub(crate) fn label_placement(address: &str, space: &str, tab: &str) -> io::Result<()> {
+    let connection = connection()?;
+    connection.client.call(
+        "terminal.label",
+        json!({"terminal": address, "labels": {"herdr.space": space, "herdr.tab": tab}}),
     )?;
     Ok(())
 }

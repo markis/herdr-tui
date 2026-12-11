@@ -207,7 +207,7 @@ impl App {
         })
     }
 
-    fn shared_layout_notice(&mut self, title: &str, context: &str) {
+    pub(super) fn shared_layout_notice(&mut self, title: &str, context: &str) {
         self.state.toast = Some(crate::app::state::ToastNotification {
             kind: crate::app::ToastKind::NeedsAttention,
             title: title.to_owned(),
@@ -315,7 +315,7 @@ impl App {
         }
     }
 
-    fn mirror_space_key(&self, ws_idx: usize) -> Option<String> {
+    pub(super) fn mirror_space_key(&self, ws_idx: usize) -> Option<String> {
         Some(
             self.state
                 .workspaces
@@ -327,12 +327,16 @@ impl App {
         )
     }
 
-    fn mirror_tab_key(&self, ws_idx: usize, tab_idx: usize) -> Option<String> {
+    pub(super) fn mirror_tab_key(&self, ws_idx: usize, tab_idx: usize) -> Option<String> {
         let mirror = self.state.workspaces.get(ws_idx)?.mirror.as_ref()?;
         Some(mirror.tabs.get(tab_idx)?.key.clone())
     }
 
-    fn mirror_pane_key(&self, ws_idx: usize, pane_id: PaneId) -> Option<(usize, String)> {
+    pub(super) fn mirror_pane_key(
+        &self,
+        ws_idx: usize,
+        pane_id: PaneId,
+    ) -> Option<(usize, String)> {
         let mirror = self.state.workspaces.get(ws_idx)?.mirror.as_ref()?;
         mirror.tabs.iter().enumerate().find_map(|(tab_idx, tab)| {
             tab.panes
@@ -556,7 +560,7 @@ impl App {
         self.respond_new_pane(id, &pane, params.focus)
     }
 
-    fn respond_new_pane(&mut self, id: String, key: &str, focus: bool) -> String {
+    pub(super) fn respond_new_pane(&mut self, id: String, key: &str, focus: bool) -> String {
         let Some((ws_idx, tab_idx, pane_id)) = self.mirrored_pane(key) else {
             return encode_error(id, "pane_not_found", "the new pane left the layout");
         };

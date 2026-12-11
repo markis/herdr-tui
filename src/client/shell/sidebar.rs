@@ -227,7 +227,7 @@ pub(crate) fn render_sidebar(
     );
 
     let entries = workspace_entries(snapshot, state.collapsed_groups);
-    let body = Rect::new(
+    let full_body = Rect::new(
         workspace_area.x,
         workspace_area.y.saturating_add(WORKSPACE_HEADER_ROWS),
         workspace_area.width,
@@ -235,6 +235,17 @@ pub(crate) fn render_sidebar(
             .height
             .saturating_sub(WORKSPACE_HEADER_ROWS + 1),
     );
+    let unplaced = super::super::unplaced_sidebar::entries(
+        state.endpoints,
+        state.active_endpoint_id,
+        snapshot,
+    );
+    let unplaced_height =
+        super::super::unplaced_sidebar::group_height(unplaced.len(), full_body.height);
+    let body = Rect {
+        height: full_body.height - unplaced_height,
+        ..full_body
+    };
     hits.workspace_body = body;
     let row_heights = entries
         .iter()
@@ -360,6 +371,14 @@ pub(crate) fn render_sidebar(
         hits.workspace_scrollbar = track;
         super::scroll::render_list_scrollbar(buffer, track, metrics, palette);
     }
+    super::super::unplaced_sidebar::render_group(
+        buffer,
+        Rect::new(body.x, body.bottom(), body.width, unplaced_height),
+        unplaced,
+        state.selected_unplaced,
+        config,
+        hits,
+    );
 
     if let Some(row) = state.workspace_drop_indicator_row.filter(|row| {
         *row >= workspace_area.y.saturating_add(1)

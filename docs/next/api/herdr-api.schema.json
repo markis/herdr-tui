@@ -4365,6 +4365,47 @@
           ],
           "type": "object"
         },
+        "TerminalPlaceParams": {
+          "description": "Places an unplaced terminal as a split of a pane; nothing is restarted.",
+          "properties": {
+            "address": {
+              "description": "The core address from `terminal.unplaced.list`.",
+              "type": "string"
+            },
+            "direction": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/request/$defs/SplitDirection"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Right when absent."
+            },
+            "focus": {
+              "default": false,
+              "type": "boolean"
+            },
+            "pane_id": {
+              "description": "The pane to split; without it, the focused pane of `tab_id`, else of the active tab.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "tab_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "address"
+          ],
+          "type": "object"
+        },
         "ToastHerdrPosition": {
           "enum": [
             "top-left",
@@ -6345,6 +6386,38 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/EmptyParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "terminal.unplaced.list",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/EmptyParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "terminal.place",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/TerminalPlaceParams"
             }
           },
           "required": [
@@ -10460,6 +10533,25 @@
             },
             {
               "properties": {
+                "terminals": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/UnplacedTerminalInfo"
+                  },
+                  "type": "array"
+                },
+                "type": {
+                  "const": "unplaced_terminal_list",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "terminals"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
                 "type": {
                   "const": "ok",
                   "type": "string"
@@ -10658,6 +10750,81 @@
             "focused",
             "pane_count",
             "agent_status"
+          ],
+          "type": "object"
+        },
+        "UnplacedTerminalInfo": {
+          "description": "A live terminal of this server's herdr-core session that no pane of the shared layout shows.",
+          "properties": {
+            "address": {
+              "description": "The core address, such as `t7`.",
+              "type": "string"
+            },
+            "created_ms": {
+              "description": "When core started it, in milliseconds since the epoch.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "cwd": {
+              "description": "The foreground program's folder, else the folder it started in.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "labels": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "type": "object"
+            },
+            "lost": {
+              "default": false,
+              "description": "Core lost its program and is starting a new shell in it.",
+              "type": "boolean"
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "pid": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "program": {
+              "description": "The foreground program's name, else the started program's.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "status": {
+              "description": "The state word the program last reported to herdr-core (OSC 7501), if any.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "address"
           ],
           "type": "object"
         },

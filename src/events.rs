@@ -91,6 +91,8 @@ pub enum AppEvent {
         /// Re-apply even an unchanged document, as after a reconnect.
         force: bool,
     },
+    /// The local core's live terminals, listed after a terminal changed.
+    CoreTerminalsListed { terminals: Vec<serde_json::Value> },
     /// A worktree-removal runtime could not be restored normally.
     WorktreeRuntimeRestoreFailed { pane_id: PaneId, operation_id: u64 },
     /// Process detection identified an agent before its screen state was confirmed.

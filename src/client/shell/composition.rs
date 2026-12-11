@@ -77,6 +77,7 @@ impl ClientShellState {
             reveal_navigation_workspace: &mut self.reveal_navigation_workspace,
             dragged_workspace_id: None,
             workspace_drop_indicator_row: None,
+            selected_unplaced: None,
         };
         if let Some(snapshot) = local_snapshot {
             render::render_sidebar(
@@ -233,6 +234,10 @@ impl ClientShellState {
                 reveal_navigation_workspace: &mut self.reveal_navigation_workspace,
                 dragged_workspace_id,
                 workspace_drop_indicator_row,
+                selected_unplaced: (self.mode == ClientShellMode::Navigate
+                    && self.navigate_workspace_id.is_none())
+                .then_some(self.navigate_unplaced.as_deref())
+                .flatten(),
             },
         );
         self.hits.panes = surface

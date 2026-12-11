@@ -12,6 +12,7 @@ pub mod response;
 pub mod server;
 pub mod session;
 pub mod tabs;
+pub mod terminals;
 pub mod workspaces;
 pub mod worktrees;
 
@@ -26,6 +27,7 @@ pub use response::*;
 pub use server::*;
 pub use session::*;
 pub use tabs::*;
+pub use terminals::*;
 pub use workspaces::*;
 pub use worktrees::*;
 
@@ -147,6 +149,8 @@ operations::define_operations! {
     PluginPaneClose(PluginPaneCloseParams) => "plugin.pane.close", true, false;
     LayoutImport(EmptyParams) => "layout.import", true, false;
     ServerDetach(EmptyParams) => "server.detach", false, false;
+    TerminalUnplacedList(EmptyParams) => "terminal.unplaced.list", false, false;
+    TerminalPlace(TerminalPlaceParams) => "terminal.place", true, true;
 }
 
 #[cfg(test)]

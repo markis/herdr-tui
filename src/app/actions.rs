@@ -1398,6 +1398,7 @@ impl AppState {
             AppEvent::WorktreeRuntimeRestoreFailed { .. } => Vec::new(),
             // The app applies the layout; AppState alone has no core terminals to attach.
             AppEvent::SharedLayoutRead { .. } => Vec::new(),
+            AppEvent::CoreTerminalsListed { .. } => Vec::new(),
             // A restart can be the first news of a loss, as after re-adopting a lost terminal.
             AppEvent::PaneProgramLost { pane_id } | AppEvent::PaneProgramRestarted { pane_id } => {
                 self.update_terminal_state(pane_id, |terminal| {

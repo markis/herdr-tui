@@ -22,6 +22,8 @@ pub(crate) struct ClientShellEndpoint {
     pending_agent_view_projection: Option<ClientEndpointAgentViewProjection>,
     pub(crate) agent_view_projection_supported: bool,
     pub(crate) methods: Option<HashSet<String>>,
+    /// The server's live terminals that no pane shows, when it sends them.
+    pub(crate) unplaced_terminals: Option<crate::protocol::endpoint::EndpointUnplacedTerminals>,
 }
 
 pub(super) struct MachineHit {
@@ -88,6 +90,8 @@ impl ClientShellState {
                 agent_view_projection_supported: previous
                     .is_some_and(|endpoint| endpoint.agent_view_projection_supported),
                 methods: previous.and_then(|endpoint| endpoint.methods.clone()),
+                unplaced_terminals: previous
+                    .and_then(|endpoint| endpoint.unplaced_terminals.clone()),
             });
         }
 
@@ -742,5 +746,6 @@ pub(super) fn local_endpoint() -> ClientShellEndpoint {
         pending_agent_view_projection: None,
         agent_view_projection_supported: false,
         methods: None,
+        unplaced_terminals: None,
     }
 }

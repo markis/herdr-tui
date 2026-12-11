@@ -547,6 +547,7 @@ impl App {
         #[cfg(unix)]
         if sharing {
             crate::shared_layout::sync::start(event_tx.clone());
+            crate::shared_layout::sync::start_terminal_lister(event_tx.clone());
         }
 
         let agent_panel_sort = agent_panel_sort_from_config(config.ui.agent_panel_sort);

@@ -97,6 +97,7 @@ impl App {
         if self.layout_is_shared() {
             self.schedule_session_save();
         }
+        self.refresh_unplaced_terminals();
         self.render_dirty.request_generic();
         self.render_notify.notify_one();
     }

@@ -438,6 +438,8 @@ fn run_terminal_command(args: &[String]) -> std::io::Result<i32> {
         "attach" => terminal_attach(&args[1..]),
         "session" => terminal_session(&args[1..]),
         "title" => terminal_title(&args[1..]),
+        "unplaced" => terminal_unplaced(&args[1..]),
+        "place" => terminal_place(&args[1..]),
         "help" | "--help" | "-h" => {
             print_terminal_help();
             Ok(0)
@@ -712,6 +714,95 @@ fn parse_terminal_dimension(raw: &str, flag: &str) -> std::io::Result<u16> {
 
 fn terminal_title(args: &[String]) -> std::io::Result<i32> {
     title::run(args)
+}
+
+const TERMINAL_UNPLACED_USAGE: &str = "usage: herdr terminal unplaced [--json]\n\n\
+  list this session's live herdr-core terminals that no pane of the shared layout shows";
+
+fn terminal_unplaced(args: &[String]) -> std::io::Result<i32> {
+    let json = match args {
+        [] => false,
+        [flag] if flag == "--json" => true,
+        [flag] if flag == "--help" || flag == "-h" => {
+            println!("{TERMINAL_UNPLACED_USAGE}");
+            return Ok(0);
+        }
+        _ => {
+            eprintln!("{TERMINAL_UNPLACED_USAGE}");
+            return Ok(2);
+        }
+    };
+    let response = send_request(&Request {
+        id: "cli:terminal:unplaced".into(),
+        method: Method::TerminalUnplacedList(crate::api::schema::EmptyParams {}),
+    })?;
+    if json || response.get("error").is_some() {
+        return print_response(&response);
+    }
+    let terminals = response["result"]["terminals"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    for terminal in terminals {
+        let field = |key: &str| terminal[key].as_str().unwrap_or("-").to_owned();
+        let label = terminal["name"]
+            .as_str()
+            .or_else(|| terminal["program"].as_str())
+            .unwrap_or("-");
+        let status = if terminal["lost"].as_bool() == Some(true) {
+            "lost".to_owned()
+        } else {
+            field("status")
+        };
+        println!("{}\t{label}\t{}\t{status}", field("address"), field("cwd"));
+    }
+    Ok(0)
+}
+
+const TERMINAL_PLACE_USAGE: &str = "usage: herdr terminal place <address> [--pane <pane_id> | --tab <tab_id>] [--down] [--focus]\n\n\
+  place an unplaced terminal as a split of a pane (default: the focused pane of the tab,\n\
+  else of the active tab); its program keeps running as it is";
+
+fn terminal_place(args: &[String]) -> std::io::Result<i32> {
+    let usage = || {
+        eprintln!("{TERMINAL_PLACE_USAGE}");
+        Ok(2)
+    };
+    let mut params = crate::api::schema::TerminalPlaceParams {
+        address: String::new(),
+        pane_id: None,
+        tab_id: None,
+        direction: None,
+        focus: false,
+    };
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                println!("{TERMINAL_PLACE_USAGE}");
+                return Ok(0);
+            }
+            "--pane" => match rest.next() {
+                Some(pane) => params.pane_id = Some(pane.clone()),
+                None => return usage(),
+            },
+            "--tab" => match rest.next() {
+                Some(tab) => params.tab_id = Some(tab.clone()),
+                None => return usage(),
+            },
+            "--down" => params.direction = Some(crate::api::schema::SplitDirection::Down),
+            "--focus" => params.focus = true,
+            other if other.starts_with('-') || !params.address.is_empty() => return usage(),
+            address => params.address = address.to_owned(),
+        }
+    }
+    if params.address.is_empty() || (params.pane_id.is_some() && params.tab_id.is_some()) {
+        return usage();
+    }
+    print_response(&send_request(&Request {
+        id: "cli:terminal:place".into(),
+        method: Method::TerminalPlace(params),
+    })?)
 }
 
 pub(super) fn parse_attach_target(args: &[String], usage: &str) -> Result<(String, bool), i32> {
@@ -1018,6 +1109,10 @@ fn print_terminal_help() {
     eprintln!("  herdr terminal session observe <target> [--cols N] [--rows N]");
     eprintln!("  herdr terminal title set <title>");
     eprintln!("  herdr terminal title clear");
+    eprintln!("  herdr terminal unplaced [--json]");
+    eprintln!(
+        "  herdr terminal place <address> [--pane <pane_id> | --tab <tab_id>] [--down] [--focus]"
+    );
     eprintln!("  detach from direct attach with ctrl+b q; send literal ctrl+b with ctrl+b ctrl+b");
 }
 

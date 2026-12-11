@@ -42,6 +42,14 @@ pub(crate) enum Intent {
         address: String,
         ratio: Option<f32>,
     },
+    /// A running terminal no block shows yet, placed as a split of `target`.
+    PlaceTerminal {
+        target: String,
+        axis: Axis,
+        pane: String,
+        container: String,
+        address: String,
+    },
     ClosePane {
         pane: String,
     },
@@ -176,6 +184,23 @@ impl Intent {
                 }
                 let block = json!({"id": pane, "type": "block", "content": {"terminal": address}});
                 split(doc, &place, *axis, block, container, *ratio)
+            }
+            Intent::PlaceTerminal {
+                target,
+                axis,
+                pane,
+                container,
+                address,
+            } => {
+                if all_terminals(doc).iter().any(|placed| placed == address) {
+                    return Err(refused(format!("terminal {address} is already placed")));
+                }
+                let place = find_node(doc, target)?;
+                if !is_block(node_at(doc, &place)?) {
+                    return Err(refused(format!("{target} is not a pane")));
+                }
+                let block = json!({"id": pane, "type": "block", "content": {"terminal": address}});
+                split(doc, &place, *axis, block, container, None)
             }
             Intent::ClosePane { pane } => {
                 let place = find_node(doc, pane)?;
@@ -1104,6 +1129,47 @@ mod tests {
         assert_eq!(weight_of(node(&after, "pn")), Some(0.5));
         assert_eq!(child_ids(node(&after, "c1"))[..2], ["p2", "pn"]);
         assert_only_touched(&before, &after, &["c1", "p2", "pn"]);
+    }
+
+    fn place(target: &str, address: &str) -> Intent {
+        Intent::PlaceTerminal {
+            target: target.into(),
+            axis: Axis::Row,
+            pane: "pn".into(),
+            container: "sn".into(),
+            address: address.into(),
+        }
+    }
+
+    #[test]
+    fn placing_a_terminal_splits_the_target_and_keeps_everything_else() {
+        let before = fixture();
+        let after = applied(place("p1", "t9"));
+        assert_eq!(child_ids(node(&after, "tb1")), vec!["p1", "pn", "c1"]);
+        assert_eq!(node(&after, "pn")["content"], json!({"terminal": "t9"}));
+        assert_eq!(weight_of(node(&after, "pn")), Some(0.25));
+        assert_eq!(node(&after, "p1")["future_node_key"], json!({"x": 1}));
+        assert_eq!(after["future_top_level"], before["future_top_level"]);
+        assert_only_touched(&before, &after, &["tb1", "p1", "pn"]);
+    }
+
+    #[test]
+    fn placing_a_terminal_already_in_the_layout_is_refused() {
+        let mut doc = fixture();
+        let placed = all_terminals(&doc);
+        let address = placed.first().cloned().unwrap();
+        let before = doc.clone();
+        let result = place("p1", &address).apply(&mut doc);
+        assert!(matches!(result, Err(OpError::Refused(_))), "{result:?}");
+        assert_eq!(doc, before);
+        assert!(
+            place("p1", "t9").new_terminal().is_none(),
+            "never killed on failure"
+        );
+        assert!(matches!(
+            place("gone", "t9").apply(&mut fixture()),
+            Err(OpError::Gone(_))
+        ));
     }
 
     #[test]

@@ -253,6 +253,20 @@ fn terminal_command() -> Command {
                 ),
         )
         .subcommand(super::title::command())
+        .subcommand(
+            Command::new("unplaced")
+                .about("List live herdr-core terminals that no pane of the shared layout shows")
+                .arg(flag("json")),
+        )
+        .subcommand(
+            Command::new("place")
+                .about("Place an unplaced terminal as a split of a pane")
+                .arg(required("address", "ADDRESS"))
+                .arg(option("pane", "PANE_ID"))
+                .arg(option("tab", "TAB_ID"))
+                .arg(flag("down"))
+                .arg(flag("focus")),
+        )
 }
 
 fn session_command() -> Command {

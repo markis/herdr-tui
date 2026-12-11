@@ -10,6 +10,7 @@ pub(crate) enum EndpointControlMessage {
     HealthPong,
     AgentViewProjection(DecodedAgentViewProjection),
     AgentCompletions(crate::protocol::endpoint::EndpointAgentCompletions),
+    UnplacedTerminals(crate::protocol::endpoint::EndpointUnplacedTerminals),
     Snapshot(Box<crate::protocol::ClientShellSnapshot>),
     Ignored,
 }
@@ -24,6 +25,11 @@ pub(crate) fn decode_endpoint_control(
     if kind == crate::protocol::endpoint::AGENT_COMPLETIONS_KIND {
         return Ok(serde_json::from_str(data)
             .map(EndpointControlMessage::AgentCompletions)
+            .unwrap_or(EndpointControlMessage::Ignored));
+    }
+    if kind == crate::protocol::endpoint::UNPLACED_TERMINALS_KIND {
+        return Ok(serde_json::from_str(data)
+            .map(EndpointControlMessage::UnplacedTerminals)
             .unwrap_or(EndpointControlMessage::Ignored));
     }
     if kind == crate::protocol::endpoint::AGENT_VIEW_PROJECTION_KIND {
@@ -79,6 +85,38 @@ mod tests {
     fn unknown_optional_controls_are_ignored() {
         assert!(matches!(
             decode_endpoint_control("future.optional", "not json").unwrap(),
+            EndpointControlMessage::Ignored
+        ));
+    }
+
+    #[test]
+    fn unplaced_terminals_are_an_optional_control_that_tolerates_new_fields() {
+        let projection = crate::protocol::endpoint::EndpointUnplacedTerminals {
+            boot_id: "boot".into(),
+            revision: 2,
+            terminals: vec![crate::protocol::endpoint::EndpointUnplacedTerminal {
+                address: "t7".into(),
+                label: "claude".into(),
+                cwd: Some("/srv".into()),
+                status: Some("working".into()),
+                lost: false,
+            }],
+        };
+        let crate::protocol::ServerMessage::EndpointControl { kind, data } =
+            crate::protocol::endpoint::unplaced_terminals_message(&projection).unwrap()
+        else {
+            panic!("endpoint control");
+        };
+        assert!(!kind.starts_with("shell.snapshot."));
+        let mut value: serde_json::Value = serde_json::from_str(&data).unwrap();
+        value["future"] = serde_json::json!(1);
+        value["terminals"][0]["future"] = serde_json::json!(true);
+        match decode_endpoint_control(&kind, &value.to_string()).unwrap() {
+            EndpointControlMessage::UnplacedTerminals(decoded) => assert_eq!(decoded, projection),
+            _ => panic!("unplaced terminals"),
+        }
+        assert!(matches!(
+            decode_endpoint_control(&kind, "invalid").unwrap(),
             EndpointControlMessage::Ignored
         ));
     }

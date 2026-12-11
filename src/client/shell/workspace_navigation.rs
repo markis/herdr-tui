@@ -137,21 +137,38 @@ impl ClientShellState {
                 });
             }
         }
-        if targets.is_empty() {
+        // The unassigned group follows the last workspace.
+        let unplaced = self.navigable_unplaced_terminals();
+        let total = targets.len() + unplaced.len();
+        if total == 0 {
             return;
         }
-        let current = self
-            .navigate_workspace_id
-            .as_ref()
-            .and_then(|selected| targets.iter().position(|target| target == selected));
+        let current = match &self.navigate_workspace_id {
+            Some(selected) => targets.iter().position(|target| target == selected),
+            None => self.navigate_unplaced.as_ref().and_then(|selected| {
+                unplaced
+                    .iter()
+                    .position(|address| address == selected)
+                    .map(|index| targets.len() + index)
+            }),
+        };
         let next = match current {
             Some(current) if mobile => {
-                (current as isize + delta).clamp(0, targets.len() as isize - 1) as usize
+                (current as isize + delta).clamp(0, total as isize - 1) as usize
             }
-            Some(current) => (current as isize + delta).rem_euclid(targets.len() as isize) as usize,
-            None if delta < 0 => targets.len() - 1,
+            Some(current) => (current as isize + delta).rem_euclid(total as isize) as usize,
+            None if delta < 0 => total - 1,
             None => 0,
         };
+        if let Some(address) = next
+            .checked_sub(targets.len())
+            .and_then(|index| unplaced.get(index))
+        {
+            self.navigate_workspace_id = None;
+            self.navigate_unplaced = Some(address.clone());
+            return;
+        }
+        self.navigate_unplaced = None;
         let target = targets.swap_remove(next);
         self.collapsed_endpoints.remove(&target.endpoint_id);
         if self.endpoints.len() == 1 && !mobile {
@@ -164,6 +181,16 @@ impl ClientShellState {
     }
 
     pub(super) fn accept_navigate_workspace(&mut self, outcome: &mut ClientShellInput) {
+        if self.navigate_workspace_id.is_none() {
+            if let Some(address) = self
+                .navigate_unplaced
+                .take()
+                .filter(|address| self.navigable_unplaced_terminals().contains(address))
+            {
+                self.place_unplaced_terminal(address, outcome);
+                return;
+            }
+        }
         let Some(target) = self.navigate_workspace_id.clone() else {
             self.mode = self.copy_or_terminal_mode();
             outcome.repaint = true;
