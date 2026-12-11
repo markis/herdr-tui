@@ -805,6 +805,10 @@
                 "null"
               ]
             },
+            "mirrored": {
+              "description": "The pane belongs to a workspace mirrored read-only from herdr-app's layout.",
+              "type": "boolean"
+            },
             "pane_id": {
               "type": "string"
             },
@@ -1087,6 +1091,10 @@
             },
             "label": {
               "type": "string"
+            },
+            "mirrored": {
+              "description": "Mirrored read-only from herdr-app's layout: its structure cannot be changed here.",
+              "type": "boolean"
             },
             "number": {
               "format": "uint",
@@ -7913,6 +7921,10 @@
                 "null"
               ]
             },
+            "mirrored": {
+              "description": "The pane belongs to a workspace mirrored read-only from herdr-app's layout.",
+              "type": "boolean"
+            },
             "pane_id": {
               "type": "string"
             },
@@ -10630,6 +10642,10 @@
             },
             "label": {
               "type": "string"
+            },
+            "mirrored": {
+              "description": "Mirrored read-only from herdr-app's layout: its structure cannot be changed here.",
+              "type": "boolean"
             },
             "number": {
               "format": "uint",

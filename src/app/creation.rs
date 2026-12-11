@@ -362,6 +362,7 @@ impl App {
             agent_session: terminal_agent_session_info(terminal),
             scroll: None,
             revision: terminal.revision,
+            mirrored: ws.is_mirrored(),
         })
     }
 
@@ -409,6 +410,7 @@ impl App {
                     checkout_path: space.checkout_path.display().to_string(),
                     is_linked_worktree: space.is_linked_worktree,
                 }),
+            mirrored: ws.is_mirrored(),
         }
     }
 }

@@ -368,6 +368,9 @@ impl App {
         let Some(ws_idx) = self.state.active else {
             return Err(std::io::Error::other("no active workspace"));
         };
+        if let Some(message) = self.state.refuse_if_mirrored(ws_idx, "open a pane here") {
+            return Err(std::io::Error::other(message));
+        }
         let previous_focus_target = self.state.current_pane_focus_target();
         let (rows, cols) = self
             .state
@@ -448,6 +451,9 @@ impl App {
         let Some(ws_idx) = self.state.active else {
             return Err(std::io::Error::other("no active workspace"));
         };
+        if let Some(message) = self.state.refuse_if_mirrored(ws_idx, "open a pane here") {
+            return Err(std::io::Error::other(message));
+        }
         let previous_focus_target = self.state.current_pane_focus_target();
         let (rows, cols) = self
             .state

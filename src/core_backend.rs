@@ -413,6 +413,9 @@ impl Connection {
             panes: Mutex::new(HashMap::new()),
         });
         connection.subscribe();
+        if let Some(watch) = doc_watch() {
+            watch.mark(true);
+        }
         debug!(
             session = connection.target.session,
             "connected to herdr-core"
@@ -442,6 +445,10 @@ impl Connection {
     }
 
     fn on_event(&self, event: &Value) {
+        if event.get("type").and_then(Value::as_str) == Some("doc") {
+            on_doc_event(event);
+            return;
+        }
         let Some(pane) = event
             .get("terminal")
             .and_then(Value::as_str)
@@ -461,6 +468,10 @@ impl Connection {
 
     /// A fresh snapshot after falling behind: apply what the skipped events would have.
     fn on_missed(&self, snapshot: &Value) {
+        // Snapshots carry no documents, and changes while behind are not replayed.
+        if let Some(watch) = doc_watch() {
+            watch.mark(false);
+        }
         let terminals = snapshot
             .get("terminals")
             .and_then(Value::as_array)
@@ -603,6 +614,8 @@ struct PaneLife {
     size: Mutex<(u16, u16)>,
     on_read: Arc<Mutex<ReadCallback>>,
     on_lifecycle: LifecycleCallback,
+    /// A terminal another client owns: never killed or removed, only detached from.
+    detach_only: bool,
 }
 
 impl PaneLife {
@@ -746,7 +759,7 @@ impl PaneLife {
             "core terminal ended"
         );
         let _ = exit.send(reason);
-        if remove {
+        if remove && !self.detach_only {
             let pane = Arc::clone(self);
             let spawned = crate::thread_spawn::spawn_named("herdr-core-rm", move || {
                 pane.connection.call_terminal("terminal.rm", &pane.address);
@@ -785,6 +798,11 @@ impl CoreIoHandle {
     /// The `herdr.terminal` label that lets a later server re-adopt this terminal.
     pub(crate) fn key(&self) -> &str {
         &self.life.key
+    }
+
+    /// Whether this pane only views a terminal another client owns.
+    pub(crate) fn detach_only(&self) -> bool {
+        self.life.detach_only
     }
 
     /// The program's pid on this machine, refreshed when core restarts the terminal.
@@ -872,7 +890,12 @@ impl CoreIoHandle {
     }
 
     /// Ends the program and removes its record; the stream reports the exit.
+    /// A detach-only pane just stops viewing: its program keeps running.
     pub(crate) fn shutdown(&self) {
+        if self.life.detach_only {
+            self.detach();
+            return;
+        }
         if !self.life.accepting.swap(false, Ordering::AcqRel) {
             // The program already ended; its exit report removes the record.
             return;
@@ -889,6 +912,27 @@ impl CoreIoHandle {
             PENDING_KILLS.end();
             warn!(pane_id = self.life.pane_id, %err, "cannot kill core terminal");
         }
+    }
+}
+
+impl CoreIoHandle {
+    fn detach(&self) {
+        let life = &self.life;
+        let _transition = lock(&life.transition);
+        life.accepting.store(false, Ordering::Release);
+        // A newer generation makes the close core sends back stale.
+        life.generation.fetch_add(1, Ordering::AcqRel);
+        life.connection.unregister(life);
+        if let Some(stream) = lock(&life.stream).take() {
+            if let Err(err) = stream.detach() {
+                debug!(pane_id = life.pane_id, %err, "cannot detach from core terminal");
+            }
+        }
+        debug!(
+            pane_id = life.pane_id,
+            address = life.address,
+            "detached from a core terminal another client owns"
+        );
     }
 }
 
@@ -982,6 +1026,7 @@ struct AttachPlan {
     history: u64,
     adopted: bool,
     saved_pid: Option<u32>,
+    detach_only: bool,
 }
 
 /// Runs the pane's program in a new core terminal and attaches to it.
@@ -1026,6 +1071,7 @@ pub(crate) fn spawn(
         history: 0,
         adopted: false,
         saved_pid: None,
+        detach_only: false,
     };
     attach(&connection, plan, pid, on_read, on_lifecycle)
 }
@@ -1052,6 +1098,7 @@ pub(crate) fn adopt(
         history: ADOPT_HISTORY_LINES,
         adopted: true,
         saved_pid: terminal.saved_pid,
+        detach_only: terminal.detach_only,
     };
     attach(&connection, plan, pid, on_read, on_lifecycle)
 }
@@ -1073,6 +1120,7 @@ fn attach(
         history,
         adopted,
         saved_pid,
+        detach_only,
     } = plan;
     let (exit_tx, exit_rx) = oneshot::channel();
     let life = Arc::new(PaneLife {
@@ -1090,6 +1138,7 @@ fn attach(
         size: Mutex::new((cols, rows)),
         on_read: Arc::new(Mutex::new(on_read)),
         on_lifecycle,
+        detach_only,
     });
     life.set_pid(initial_pid);
 
@@ -1199,9 +1248,23 @@ pub(crate) struct SessionTerminal {
     pub live: bool,
     /// The program pid its pane saved, 0 when core had lost it then.
     pub saved_pid: Option<u32>,
+    /// Owned by another client (herdr-app): viewed, never killed or removed.
+    pub detach_only: bool,
 }
 
 impl SessionTerminal {
+    /// A live terminal herdr-app placed in its layout, attached to by address.
+    pub(crate) fn mirrored(address: &str) -> Self {
+        Self {
+            address: address.to_owned(),
+            key: String::new(),
+            pid: None,
+            live: true,
+            saved_pid: None,
+            detach_only: true,
+        }
+    }
+
     pub(crate) fn with_saved_pid(mut self, saved_pid: Option<u32>) -> Self {
         self.saved_pid = saved_pid;
         self
@@ -1239,6 +1302,7 @@ pub(crate) fn session_terminals() -> io::Result<Vec<SessionTerminal>> {
                 pid: pid_of(terminal),
                 live: terminal.get("state").and_then(Value::as_str) != Some("finished"),
                 saved_pid: None,
+                detach_only: false,
             })
         })
         .collect())
@@ -1277,6 +1341,103 @@ pub(crate) fn remove_finished_records(claimed: &HashSet<String>) -> io::Result<F
         cleanup.removed += 1;
     }
     Ok(cleanup)
+}
+
+/// What woke a document reader.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DocWake {
+    pub dirty: bool,
+    /// A new core connection: the document must be read again even at the same version.
+    pub reconnected: bool,
+}
+
+/// Wakes the reader of one core document when it may have changed.
+pub(crate) struct DocWatch {
+    name: String,
+    state: Mutex<DocWake>,
+    wake: Condvar,
+}
+
+static DOC_WATCH: Mutex<Option<Arc<DocWatch>>> = Mutex::new(None);
+
+/// Starts routing the local core's events for document `name` to the returned watch.
+pub(crate) fn watch_doc(name: &str) -> Arc<DocWatch> {
+    let watch = Arc::new(DocWatch {
+        name: name.to_owned(),
+        state: Mutex::new(DocWake {
+            dirty: true,
+            reconnected: false,
+        }),
+        wake: Condvar::new(),
+    });
+    *lock(&DOC_WATCH) = Some(Arc::clone(&watch));
+    watch
+}
+
+fn doc_watch() -> Option<Arc<DocWatch>> {
+    lock(&DOC_WATCH).clone()
+}
+
+/// Doc events name the document; other machines' documents carry `machine` and are ignored.
+fn on_doc_event(event: &Value) {
+    let Some(watch) = doc_watch() else {
+        return;
+    };
+    let data = event.get("data").unwrap_or(&Value::Null);
+    let remote = event.get("machine").or_else(|| data.get("machine"));
+    if remote.is_some_and(|machine| !machine.is_null()) {
+        return;
+    }
+    if data.get("name").and_then(Value::as_str) == Some(watch.name.as_str()) {
+        watch.mark(false);
+    }
+}
+
+impl DocWatch {
+    fn mark(&self, reconnected: bool) {
+        let mut state = lock(&self.state);
+        state.dirty = true;
+        state.reconnected |= reconnected;
+        self.wake.notify_all();
+    }
+
+    /// Waits up to `timeout` for a change and takes what woke it.
+    pub(crate) fn wait(&self, timeout: Duration) -> DocWake {
+        let deadline = Instant::now() + timeout;
+        let mut state = lock(&self.state);
+        while !state.dirty {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            state = self
+                .wake
+                .wait_timeout(state, left)
+                .map(|(guard, _)| guard)
+                .unwrap_or_else(|poisoned| poisoned.into_inner().0);
+        }
+        std::mem::take(&mut *state)
+    }
+
+    /// Asks for another read, as after a failed one.
+    pub(crate) fn retry(&self, reconnected: bool) {
+        self.mark(reconnected);
+    }
+}
+
+/// Reads a document of the local core: its value (null when unwritten) and version.
+pub(crate) fn doc_get(name: &str) -> io::Result<(Value, u64)> {
+    let connection = connection()?;
+    let reply = connection.client.call("doc.get", json!({"name": name}))?;
+    let version = reply.get("version").and_then(Value::as_u64).unwrap_or(0);
+    Ok((reply.get("value").cloned().unwrap_or(Value::Null), version))
+}
+
+/// Whether there is no open core connection, so the next call reconnects.
+pub(crate) fn connection_is_down() -> bool {
+    lock(&CONNECTION)
+        .as_ref()
+        .is_none_or(|connection| connection.client.is_closed())
 }
 
 #[cfg(test)]

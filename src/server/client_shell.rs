@@ -3,6 +3,9 @@ use ratatui::layout::Rect;
 use crate::app;
 use crate::protocol::{self, FrameData};
 
+/// Sidebar prefix for a workspace mirrored from herdr-app's layout.
+const MIRRORED_MARK: &str = "⇄ ";
+
 #[cfg(test)]
 pub(super) fn snapshot(
     app: &app::App,
@@ -82,7 +85,11 @@ pub(super) fn snapshot_with_completions(
                     .display()
                     .to_string(),
                 number: workspace.number,
-                label: workspace.label,
+                label: if workspace.mirrored {
+                    format!("{MIRRORED_MARK}{}", workspace.label)
+                } else {
+                    workspace.label
+                },
                 custom_label: state.custom_name.is_some(),
                 branch: state.branch(),
                 git_ahead_behind: state.git_ahead_behind(),

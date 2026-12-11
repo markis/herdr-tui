@@ -19,6 +19,7 @@ mod creation;
 mod custom_commands;
 mod git_refresh;
 mod ids;
+mod mirror;
 mod popup;
 mod runtime;
 mod session;
@@ -173,6 +174,8 @@ pub struct App {
     resume_agents_on_restore: bool,
     /// `core.enabled` as configured at start; the backend is chosen once per server.
     core_enabled_config: bool,
+    /// `core.share_layout` as configured at start.
+    share_layout_config: bool,
     next_agent_resume_at: Option<Instant>,
     pub(crate) session_save_deadline: Option<Instant>,
     pub(crate) session_save_thread: Option<std::thread::JoinHandle<()>>,
@@ -502,6 +505,11 @@ impl App {
         if policy.restore_session && crate::core_backend::enabled() {
             remove_finished_core_records(&restored_terminal_runtimes);
         }
+        // Restored native workspaces come first; mirrored ones are added as the document arrives.
+        #[cfg(unix)]
+        if policy.restore_session && crate::core_backend::enabled() && config.core.share_layout {
+            crate::shared_layout::sync::start(event_tx.clone());
+        }
 
         let agent_panel_sort = agent_panel_sort_from_config(config.ui.agent_panel_sort);
 
@@ -705,6 +713,7 @@ impl App {
             pending_host_appearance_deadline: None,
             pane_host_appearance: None,
             core_enabled_config: config.core.enabled,
+            share_layout_config: config.core.share_layout,
             startup_per_agent_delay: Duration::from_millis(
                 config.session.startup_per_agent_delay_ms.into(),
             ),
@@ -993,6 +1002,11 @@ impl App {
         if !invalid_section("core") && config.core.enabled != self.core_enabled_config {
             diagnostics
                 .push("core.enabled changes require restarting Herdr; kept current setting".into());
+        }
+        if !invalid_section("core") && config.core.share_layout != self.share_layout_config {
+            diagnostics.push(
+                "core.share_layout changes require restarting Herdr; kept current setting".into(),
+            );
         }
         // The fallback lasts until a restart, so a reload keeps reporting it.
         #[cfg(unix)]

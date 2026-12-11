@@ -277,14 +277,29 @@ pub fn capture(
     active: Option<usize>,
     selected: usize,
 ) -> SessionSnapshot {
+    // Mirrored workspaces come back from herdr-app's document, not from this file.
+    let native_index = |index: usize| {
+        workspaces
+            .get(index)
+            .filter(|workspace| !workspace.is_mirrored())
+            .map(|_| {
+                workspaces[..index]
+                    .iter()
+                    .filter(|ws| !ws.is_mirrored())
+                    .count()
+            })
+    };
+    let natives = workspaces.iter().filter(|ws| !ws.is_mirrored()).count();
+    let fallback = (natives > 0).then_some(0);
     SessionSnapshot {
         version: SNAPSHOT_VERSION,
         workspaces: workspaces
             .iter()
+            .filter(|workspace| !workspace.is_mirrored())
             .map(|workspace| capture_workspace(workspace, terminals, terminal_runtimes))
             .collect(),
-        active,
-        selected,
+        active: active.and_then(|active| native_index(active).or(fallback)),
+        selected: native_index(selected).unwrap_or(0),
         sidebar_width: None,
         sidebar_section_split: None,
         collapsed_space_keys: std::collections::HashSet::new(),
@@ -440,6 +455,7 @@ pub fn capture_history(
         layout_fingerprint: layout_fingerprint(snapshot),
         workspaces: workspaces
             .iter()
+            .filter(|workspace| !workspace.is_mirrored())
             .map(|workspace| WorkspaceHistorySnapshot {
                 tabs: workspace
                     .tabs

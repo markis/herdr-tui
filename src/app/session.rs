@@ -38,7 +38,7 @@ impl App {
     }
 
     fn capture_session_save_job(&self) -> SessionSaveJob {
-        if self.state.workspaces.is_empty() {
+        if self.state.workspaces.iter().all(|ws| ws.is_mirrored()) {
             SessionSaveJob::Clear
         } else {
             let snapshot = crate::persist::capture(

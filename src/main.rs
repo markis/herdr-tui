@@ -56,6 +56,7 @@ mod render_signal;
 mod selection;
 mod server;
 mod session;
+mod shared_layout;
 mod sound;
 mod terminal;
 mod terminal_effects;
@@ -239,6 +240,7 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # Read at server start; HERDR_CORE_BACKEND=1 or 0 overrides it. Requires a server restart.
 # [core]
 # enabled = false
+# share_layout = false   # mirror herdr-app's layout, read-only (needs enabled = true)
 
 # [worktrees]
 # directory = "~/.herdr/worktrees"
