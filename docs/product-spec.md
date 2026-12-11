@@ -104,7 +104,7 @@ Requires `automatic_input` in core's `hello.features`. `size_control` is optiona
 | Session (`default`, named) | `HC_SESSION` of the same name. One core, one daemon, one socket per session. |
 | Workspace, tab, pane tree, focus, zoom | Daemon model, persisted as a core document. Core never sees them. |
 | Pane | One terminal, started with `terminal.run` (`keep: true`, `no_parent: true`, `no_notify: true`, explicit `size`, `cwd`, `env`). |
-| Public IDs `w1`, `w1:t1`, `w1:p1` | Daemon-assigned, as today. Stored on the terminal as labels (`herdr.pane`, `herdr.tab`, `herdr.workspace`) so an orphaned terminal can be re-adopted. |
+| Public IDs `w1`, `w1:t1`, `w1:p1` | Server-assigned, as today, and not stored in core: they are renumbered on restore and change when a pane moves. Each core terminal instead carries `herdr.session` (the herdr session's data directory) and `herdr.terminal` (a key minted at start and saved per pane in `session.json`). Re-adoption matches on those. |
 | `terminal_id` (`term_…`) | Stable daemon id mapped to the core address (`t7`, `box/t7`). |
 | Pane env (`HERDR_ENV`, `HERDR_PANE_ID`, `HERDR_SOCKET_PATH`, `HERDR_BIN_PATH`, `TERM_PROGRAM=herdr`, …) | Passed through `terminal.run` `env`. `HC_TERMINAL_ID` is also present and harmless. |
 | `pane send-text`, `send-keys`, `run`, `agent prompt` | Server writes DATA to its attach stream, as it writes to the PTY today. Not `terminal.send` or `terminal.keys`: their draft-wait, quiet-wait and blocked-refusal semantics differ from herdr's. |
@@ -144,7 +144,7 @@ Alternatives considered and rejected in `.local/prd/m0/w3-remote-transport.md`: 
 ### 6.6 Coexistence with herdr-app and mobile
 
 - **TUI terminals in other clients.** Every pane is an ordinary core terminal, so herdr-app, mobile and `hc ls` list it. Panes get a readable core `name` where one is set, and `herdr.*` labels.
-- **Other clients' terminals in the TUI.** Terminals without `herdr.*` labels appear in a separate "Unassigned" sidebar group per machine. Opening one adopts it into a pane in the current tab (labels are added; the program is untouched). Nothing is adopted automatically.
+- **Other clients' terminals in the TUI.** Terminals without `herdr.*` labels, and labelled terminals that no pane claims after a restart, appear in a separate "Unassigned" sidebar group per machine. Until that group exists they keep running untouched: a restarted server removes only finished records labelled for its own session and never kills a live terminal it does not own a pane for. Opening one adopts it into a pane in the current tab (labels are added; the program is untouched). Nothing is adopted automatically.
 - **Shared viewing.** When herdr and another client view the same terminal, core decides whose grid applies. Verified in the spike: `hc read` and `hc keys` from outside work on a herdr pane and the TUI shows the result.
 - **Closing** (decided 2026-12-11). Closing a pane that was adopted from another client detaches and removes the labels; it does not kill the program. Panes the TUI created are killed on close, as today.
 - **Layout is not shared.** herdr-app keeps its own layout (a core document named `herdr-app` appears in the core API docs). Its format is not documented in the material read, so the TUI neither reads nor writes it. Workspaces, tabs and splits made in one client do not appear in the other.
@@ -197,6 +197,8 @@ These cannot match today's behavior without changing core. All rows were accepte
 | Processes see only herdr's environment cleanup. | Core starts terminals from the login environment, not the launching shell's. | Daemon passes herdr's computed environment explicitly through `env`. Verify nothing is lost. |
 | Other core clients do not exist. | herdr-app, mobile and `hc` share the core and can start, resize or kill terminals behind herdr. | Daemon reconciles from events: a pane whose terminal is removed closes; unlabelled terminals appear under "Unassigned" (section 6.6). |
 | Programs see `TERM_PROGRAM=herdr`. | Core 0.1.23 sets `TERM_PROGRAM=ghostty` and ignores the value passed in `env` (observed in the spike). | Accepted 2026-12-11. |
+| A program's first output always reaches the pane. | herdr attaches about 100 ms after core starts the program. Text printed before that is recovered from core's screen and history, but side effects (bell, clipboard writes, title changes) emitted by a program that exits at once can be lost. | Known gap; needs an atomic run-and-attach in core to close. |
+| Saved pane history is replayed into a restored pane (`experimental.pane_history`). | Core's first paint resets the screen, wiping seeded history. | Replaced by re-adoption (history comes from core) and, after a reboot, core's `restore_screen`. |
 | Draft protection does not exist. | `terminal.send` waits on a human draft. | herdr does not use `terminal.send`, so no change. `hc send` from an agent into a herdr pane keeps core's behavior. |
 
 ## 10. Risks and open design work
@@ -224,9 +226,14 @@ Still open, hardest first:
    - Test suite (nextest, 3,952 tests): PTY backend 3,950 pass, 2 fail. Core backend 3,904 pass, 48 fail: the same 2, 13 live-handoff tests (deleted by design), and 33 others. The 33 were not triaged one by one; the error messages sampled were all the harness failing to start or reach a core inside the test's isolated HOME and PATH.
    - Spike shortcuts to replace in milestone 1: one `hc connect` child per pane, `rm: true` with no `keep`, kill-by-pid on drop, a sleeping thread for prompt submission, pixel sizes dropped on resize.
 1. **Backend swap, local, single client.** Panes on core terminals, attach, input, resize, layout document, detach and reattach. Exit: daily-usable locally with no agents.
-   - In progress (2026-12-11). Done: test runner `scripts/test-core-backend.sh`, which gives each isolated test server its own core and stops those cores afterwards; programs that exit immediately now produce a pane with their output and an exit, as on the PTY backend; closing a pane kills and removes its core terminal; `src/core_client.rs`, a single multiplexed core connection with calls, attach streams and events, unit-tested against a fake core and not yet wired in.
-   - Suite on the core backend: 3,945 of 3,960 pass. Failing: 12 live-handoff tests (to delete), 2 that also fail on the PTY backend, and `restore_seeds_saved_pane_history_into_runtime` (core's first paint resets the screen, wiping history herdr seeded; belongs with the persistence work).
-   - Next: move `core_backend` onto `core_client` (one connection per server, event-driven exit and pid refresh), then detach-only drop and server-restart re-adoption.
+   - In progress (2026-12-11). Done and merged on `core-backend`:
+     - One shared core connection per herdr server (`src/core_client.rs`, `src/core_backend.rs`); core events drive pane exit and pid refresh.
+     - Re-adoption: a server killed uncleanly and restarted takes its panes' programs back (same pid, history, input). Clean stops (`server stop`, SIGTERM, SIGINT, pane, tab and workspace close) still end programs.
+     - Self-update disabled (section 8).
+     - Test runner `scripts/test-core-backend.sh` with an isolated core per test server and cleanup afterwards.
+     - Programs that exit immediately still produce a pane with their output and an exit.
+   - Suites: default backend 3,964 of 3,964. Core backend 3,962 of 3,978; the 16 failures are 12 live-handoff tests (to delete), two fake-agent tests not yet rerun on core since their fix, `restore_seeds_saved_pane_history_into_runtime` and `spawned_pty_reader_aggregates_terminal_bells` (both in section 9). Full core runs can show extra timeouts when the machine is busy.
+   - Next: start terminals with `keep` and handle `lost` / `restarted`; a config switch and session mapping so the backend can be used daily; then delete the PTY and handoff layers.
 2. **Daemon parity.** Detection, agents, socket API and CLI, events, notifications, session restore with agent resume. Exit: herdr's API and detection test suites pass against the core backend.
 3. **Plugins, worktrees, popups, Kitty graphics, multi-client.**
 4. **Remote.** Saved machines, `--remote`, `--machine`.
