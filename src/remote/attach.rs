@@ -1554,6 +1554,9 @@ fn prepare_discovered_remote_herdr(
             require_surface_interest,
         )?;
     }
+    if override_binary.is_none() && !local_binary_can_seed_remote(&remote_herdr.platform) {
+        return Err(upstream_release_download_disabled(&remote_herdr.platform));
+    }
     if !stop_after_install_approved {
         confirm_remote_install(
             &ssh.destination(),
@@ -1624,6 +1627,10 @@ fn prepare_windows_remote_herdr(
                 });
             }
         }
+    }
+
+    if override_package.is_none() {
+        return Err(upstream_release_download_disabled(&remote_herdr.platform));
     }
 
     let stop_after_install_approved = if let Some(candidate) = candidates.first() {
@@ -2678,7 +2685,25 @@ fn remote_shell_resolves_managed_install(stdout: &str) -> bool {
         .is_some_and(|path| path.ends_with("/.local/bin/herdr"))
 }
 
+fn upstream_release_download_disabled(platform: &RemotePlatform) -> io::Error {
+    let artifact = if platform.is_windows() {
+        "a herdr Windows .zip package"
+    } else {
+        "a herdr binary"
+    };
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "this herdr is a fork built from source and does not download upstream releases for remote hosts; build {artifact} for {} from this source and set {REMOTE_BINARY_ENV_VAR}=<path>, or install it on the remote manually",
+            platform.asset_key()
+        ),
+    )
+}
+
 fn download_release_asset(platform: &RemotePlatform) -> io::Result<InstallSource> {
+    if !crate::update::UPSTREAM_RELEASES_ENABLED {
+        return Err(upstream_release_download_disabled(platform));
+    }
     let asset_key = platform.asset_key();
     let asset = remote_release_asset(&asset_key)?;
 
@@ -6122,6 +6147,21 @@ function Get-Process {
             .expect("override source");
         assert_eq!(source.path, PathBuf::from("/tmp/herdr-aarch64"));
         assert!(source.temporary_dir.is_none());
+    }
+
+    #[test]
+    fn resolve_install_source_refuses_upstream_release_download() {
+        for (os, artifact) in [("freebsd", "a herdr binary"), ("windows", ".zip package")] {
+            let platform = RemotePlatform { os, arch: "x86_64" };
+            let err = match resolve_install_source(&platform, None) {
+                Ok(_) => panic!("upstream download must be refused for {os}"),
+                Err(err) => err,
+            };
+            assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+            let message = err.to_string();
+            assert!(message.contains(REMOTE_BINARY_ENV_VAR), "{message}");
+            assert!(message.contains(artifact), "{message}");
+        }
     }
 
     #[cfg(windows)]

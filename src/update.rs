@@ -22,6 +22,15 @@ use std::time::{Duration, Instant};
 use interprocess::local_socket::traits::Stream as _;
 use serde::{Deserialize, Deserializer};
 
+/// This fork is built from source; upstream release channels would replace it with upstream herdr.
+pub(crate) const UPSTREAM_RELEASES_ENABLED: bool = false;
+pub(crate) const SELF_UPDATE_DISABLED_MESSAGE: &str = "self-update is disabled: this herdr is a fork built from source and does not install upstream releases.\nTo update, pull the latest source and rebuild it (`just` or `cargo build --release`).";
+
+/// The configured `update.version_check` value is kept for config compatibility but never enables checks.
+pub(crate) fn version_check_enabled(configured: bool) -> bool {
+    UPSTREAM_RELEASES_ENABLED && configured
+}
+
 const STABLE_UPDATE_MANIFEST_URL: &str = "https://herdr.dev/latest.json";
 const PREVIEW_UPDATE_MANIFEST_URL: &str = "https://herdr.dev/preview.json";
 const HOMEBREW_FORMULA_API_URL: &str = "https://formulae.brew.sh/api/formula/herdr.json";
@@ -2181,6 +2190,9 @@ fn preserve_preview_channel_for_install(
 
 /// Manual self-update command (`herdr update`).
 pub fn self_update(options: SelfUpdateOptions) -> Result<Version, String> {
+    if !UPSTREAM_RELEASES_ENABLED {
+        return Err(SELF_UPDATE_DISABLED_MESSAGE.to_string());
+    }
     let channel = UpdateChannel::configured();
 
     if is_homebrew_managed_install() {
@@ -2425,6 +2437,9 @@ fn print_outdated_integration_notice_with_updated_binary(updated_exe: &Path) {
 /// Background update check: only surface availability and release notes.
 /// Runs in a background thread at startup.
 pub fn auto_update(events: tokio::sync::mpsc::Sender<crate::events::AppEvent>) {
+    if !UPSTREAM_RELEASES_ENABLED {
+        return;
+    }
     crate::logging::update_check_started();
     if let Ok(version) = env::var(FAKE_UPDATE_VERSION_ENV) {
         let version = version.trim();
@@ -4310,5 +4325,33 @@ mod tests {
                     .is_some_and(|value| value.len() == 64));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod fork_update_tests {
+    use super::*;
+
+    #[test]
+    fn version_check_stays_off_even_when_configured() {
+        assert!(!version_check_enabled(true));
+        assert!(!version_check_enabled(false));
+    }
+
+    #[test]
+    fn self_update_refuses_without_downloading() {
+        for live_handoff in [false, true] {
+            let err = self_update(SelfUpdateOptions { live_handoff })
+                .expect_err("self-update must be disabled");
+            assert_eq!(err, SELF_UPDATE_DISABLED_MESSAGE);
+        }
+        assert!(SELF_UPDATE_DISABLED_MESSAGE.starts_with("self-update is disabled"));
+    }
+
+    #[test]
+    fn auto_update_sends_no_update_notice() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        auto_update(tx);
+        assert!(rx.try_recv().is_err());
     }
 }

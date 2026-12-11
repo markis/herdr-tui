@@ -383,7 +383,9 @@ fn machine_setup_accepts_a_native_windows_probe_without_a_posix_probe() {
     assert_eq!(order.first().copied(), Some("windows"), "{}", result.output);
     assert!(!order.contains(&"posix-probe"), "{}", result.output);
     assert!(
-        result.output.contains("installation cancelled"),
+        result
+            .output
+            .contains("does not download upstream releases for remote hosts"),
         "{}",
         result.output
     );
