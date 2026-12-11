@@ -405,6 +405,31 @@ for 30 seconds. A stalled stream can end without a final `terminal.closed` recor
 the pane and other clients keep running. Quiet panes do not trigger this timeout.
 `terminal title clear` hands the outer terminal window title back to `ui.window_title`.
 
+## Unplaced terminals
+
+```bash
+herdr terminal unplaced [--json]
+herdr terminal place <address> [--pane <pane_id> | --tab <tab_id>] [--down] [--focus]
+```
+
+With `[core] share_layout = true`, `terminal unplaced` lists the live herdr-core
+terminals of this session that no pane shows: terminals started with `hc run`
+or by an agent through hc, terminals herdr-app parked, and terminals an earlier
+herdr left unclaimed. Each line is the core address, the terminal's name or
+program, its folder, and the state its program reports to herdr-core. Terminals
+on other machines, terminals of other herdr sessions, and finished terminals are
+left out. A terminal labelled for a herdr-app space is listed only after it stays
+unplaced for 3 seconds, because herdr-app adopts those itself.
+
+`terminal place` adds one as a split of a pane, to the right unless `--down`
+(default target: the focused pane of `--tab`, else of the active tab). Its
+program keeps running as it is; nothing is restarted. Once placed, it is a
+shared pane like any other: closing it ends its program. The sidebar shows the
+same terminals in an "unassigned" group under the spaces; click one, or select
+it with the navigation keys and press Enter, to place it beside the focused pane.
+Both commands need the core backend with `share_layout`; otherwise the list is
+empty and placing is refused with `layout_not_shared`.
+
 ## Output waits
 
 Wait for output in a pane:

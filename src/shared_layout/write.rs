@@ -374,6 +374,12 @@ pub(crate) trait SharedBackend: DocStore + Send {
     }
     /// Labels a terminal kept from a saved pane for the space and tab it now sits in.
     fn place_terminal(&mut self, _address: &str, _key: &str, _space: &str, _tab: &str) {}
+    /// The core's live terminals as it lists them, for placing one not yet seen.
+    fn live_terminal_records(&mut self) -> Result<Vec<Value>, String> {
+        Ok(Vec::new())
+    }
+    /// Labels a placed terminal with herdr-app's space and tab, as herdr-app's adoption does.
+    fn label_placement(&mut self, _address: &str, _space: &str, _tab: &str) {}
 }
 
 /// A running terminal a saved pane can take back.
@@ -404,6 +410,8 @@ pub(crate) struct SharedWrites {
     pub pending_resize: Option<PendingResize>,
     /// Identities promised to nodes the next write adds.
     pub reserved: super::Reservations,
+    /// Live terminals no block of the document shows.
+    pub unplaced: super::unplaced::UnplacedSet,
     /// Saved workspaces left out of the document until `herdr layout import`.
     pub pending_import: Vec<crate::persist::WorkspaceSnapshot>,
     /// Saved workspaces whose fate waits for the first document read, which failed at start.
@@ -493,6 +501,16 @@ impl SharedBackend for CoreBackend {
         let placement = crate::core_backend::SharedPlacement { space, tab, key };
         if let Err(err) = crate::core_backend::label_shared_terminal(address, key, placement) {
             tracing::warn!(address, %err, "cannot label a kept herdr-core terminal");
+        }
+    }
+
+    fn live_terminal_records(&mut self) -> Result<Vec<Value>, String> {
+        crate::core_backend::list_live_terminals().map_err(|err| err.to_string())
+    }
+
+    fn label_placement(&mut self, address: &str, space: &str, tab: &str) {
+        if let Err(err) = crate::core_backend::label_placement(address, space, tab) {
+            tracing::warn!(address, %err, "cannot label a placed herdr-core terminal");
         }
     }
 }

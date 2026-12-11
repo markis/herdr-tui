@@ -7,6 +7,7 @@ mod reconcile;
 pub(crate) mod source;
 #[cfg(unix)]
 pub(crate) mod sync;
+pub(crate) mod unplaced;
 pub(crate) mod validate;
 pub(crate) mod write;
 

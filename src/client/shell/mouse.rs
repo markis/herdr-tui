@@ -2159,6 +2159,16 @@ impl ClientShellState {
                     );
                     return;
                 }
+                let unplaced = self
+                    .hits
+                    .unplaced
+                    .iter()
+                    .find(|(rect, _)| super::contains(*rect, point))
+                    .map(|(_, address)| address.clone());
+                if let Some(address) = unplaced {
+                    self.place_unplaced_terminal(address, outcome);
+                    return;
+                }
                 let scrollbar_hit = self
                     .hits
                     .panes

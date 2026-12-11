@@ -31,6 +31,33 @@ pub const AGENT_VIEW_PROJECTION_CAPABILITY: &str = "agent_view_projection";
 pub const AGENT_VIEW_PROJECTION_KIND: &str = "endpoint.agent-view.v1";
 pub const AGENT_COMPLETIONS_CAPABILITY: &str = "agent_completions";
 pub const AGENT_COMPLETIONS_KIND: &str = "endpoint.agent-completions.v1";
+pub const UNPLACED_TERMINALS_CAPABILITY: &str = "unplaced_terminals";
+pub const UNPLACED_TERMINALS_KIND: &str = "endpoint.unplaced-terminals.v1";
+
+/// Optional companion to a V1 snapshot: the session's live terminals that no pane shows.
+/// Clients that do not know this kind ignore it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndpointUnplacedTerminals {
+    pub boot_id: String,
+    pub revision: u64,
+    #[serde(default)]
+    pub terminals: Vec<EndpointUnplacedTerminal>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndpointUnplacedTerminal {
+    /// What `terminal.place` takes.
+    pub address: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    /// The program's own state word (OSC 7501), such as `working`.
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub lost: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EndpointAgentCompletions {
@@ -122,6 +149,15 @@ pub fn agent_completions_message(
     })
 }
 
+pub fn unplaced_terminals_message(
+    projection: &EndpointUnplacedTerminals,
+) -> serde_json::Result<ServerMessage> {
+    Ok(ServerMessage::EndpointControl {
+        kind: UNPLACED_TERMINALS_KIND.into(),
+        data: serde_json::to_string(projection)?,
+    })
+}
+
 pub fn agent_view_projection_message(
     boot_id: &str,
     revision: u64,
@@ -174,6 +210,7 @@ impl EndpointServerWelcome {
                 HEALTH_CHECK_CAPABILITY.into(),
                 AGENT_VIEW_PROJECTION_CAPABILITY.into(),
                 AGENT_COMPLETIONS_CAPABILITY.into(),
+                UNPLACED_TERMINALS_CAPABILITY.into(),
             ],
             error: None,
         }
@@ -385,6 +422,7 @@ mod tests {
                 HEALTH_CHECK_CAPABILITY.to_string(),
                 AGENT_VIEW_PROJECTION_CAPABILITY.to_string(),
                 AGENT_COMPLETIONS_CAPABILITY.to_string(),
+                UNPLACED_TERMINALS_CAPABILITY.to_string(),
             ]
         );
     }

@@ -11,6 +11,7 @@ pub(super) mod responses;
 mod session;
 mod shared_layout;
 mod tabs;
+mod unplaced;
 mod workspaces;
 mod worktrees;
 
@@ -195,6 +196,11 @@ impl App {
 
         if let AppEvent::SharedLayoutRead { layout, force } = ev {
             self.apply_shared_layout(*layout, force);
+            return Vec::new();
+        }
+
+        if let AppEvent::CoreTerminalsListed { terminals } = ev {
+            self.handle_core_terminals_listed(terminals);
             return Vec::new();
         }
 
@@ -1315,6 +1321,10 @@ impl App {
                 return self.handle_plugin_pane_close(request.id, params);
             }
             Method::LayoutImport(_) => return self.handle_layout_import(request.id),
+            Method::TerminalUnplacedList(_) => {
+                return self.handle_terminal_unplaced_list(request.id)
+            }
+            Method::TerminalPlace(params) => return self.handle_terminal_place(request.id, params),
             _ => {
                 return responses::encode_error(
                     request.id,

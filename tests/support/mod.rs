@@ -384,6 +384,14 @@ pub fn read_server_message(stream: &mut UnixStream) -> Result<(u32, Vec<u8>), St
     Ok((variant, payload[consumed..].to_vec()))
 }
 
+/// The kind and JSON data of an EndpointControl payload from `read_server_message`.
+pub fn decode_endpoint_control_payload(payload: &[u8]) -> Option<(String, String)> {
+    let mut offset = 0;
+    let kind = decode_string(payload, &mut offset).ok()?;
+    let data = decode_string(payload, &mut offset).ok()?;
+    Some((kind, data))
+}
+
 pub fn send_client_shell_shift_enter(stream: &mut UnixStream, pane_id: &str) -> Result<(), String> {
     let mut payload = encode_varint_u32(CLIENT_MESSAGE_CLIENT_SHELL_PANE_INPUT);
     payload.extend_from_slice(&encode_varint_u32(pane_id.len() as u32));

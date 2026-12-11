@@ -2014,6 +2014,20 @@ impl HeadlessServer {
                         return false;
                     }
                 };
+                let unplaced = self.app.unplaced_projection(&seed_snapshot.boot_id);
+                let unplaced_message = match unplaced
+                    .as_ref()
+                    .map(crate::protocol::endpoint::unplaced_terminals_message)
+                    .transpose()
+                {
+                    Ok(message) => message,
+                    Err(err) => {
+                        warn!(client_id, err = %err, "failed to encode unplaced terminals");
+                        None
+                    }
+                };
+                connection.shell_unplaced_revision =
+                    unplaced.as_ref().map(|projection| projection.revision);
                 connection.shell_location = Some(location);
                 connection.shell_snapshot = Some(seed_snapshot);
                 connection.shell_agent_completions = Some(completion_projection);
@@ -2023,6 +2037,9 @@ impl HeadlessServer {
                     self.popup_owner_tab_id = self.shell_tab_id_for_client(client_id);
                 }
                 if let Some(message) = projection_message {
+                    self.send_to_client(client_id, message);
+                }
+                if let Some(message) = unplaced_message {
                     self.send_to_client(client_id, message);
                 }
                 self.send_to_client(client_id, completion_message);

@@ -1,6 +1,20 @@
 use super::*;
 
 impl HeadlessServer {
+    /// The unplaced-terminal list as framed bytes; empty when it cannot be encoded.
+    fn framed_unplaced_terminals(app: &crate::app::App, boot_id: &str) -> Vec<u8> {
+        let Some(projection) = app.unplaced_projection(boot_id) else {
+            return Vec::new();
+        };
+        crate::protocol::endpoint::unplaced_terminals_message(&projection)
+            .map_err(std::io::Error::other)
+            .and_then(|message| Self::frame_server_message(&message).map_err(std::io::Error::other))
+            .unwrap_or_else(|err| {
+                warn!(err = %err, "failed to frame unplaced terminals");
+                Vec::new()
+            })
+    }
+
     pub(super) fn note_interactive_input(&mut self, pane_id: crate::layout::PaneId, now: Instant) {
         self.interactive_input_deadlines
             .retain(|_, deadline| *deadline > now);
@@ -558,6 +572,9 @@ impl HeadlessServer {
         }
 
         let mut broken_clients: Vec<u64> = Vec::new();
+        let unplaced_revision = self.app.unplaced_revision();
+        // Framed at most once per pass, and only when some client's state is sent.
+        let mut unplaced_framed: Option<Vec<u8>> = None;
         for (client_id, (cols, rows), cell_size, _is_foreground, mode) in render_targets {
             #[cfg(unix)]
             if matches!(mode, ClientConnectionMode::TerminalObserve { .. })
@@ -648,6 +665,7 @@ impl HeadlessServer {
                 if client.shell_snapshot.as_ref() != Some(&candidate)
                     || client.shell_agent_completions.as_ref() != Some(&completions)
                     || client.shell_agent_view != agent_view
+                    || client.shell_unplaced_revision != unplaced_revision
                 {
                     client.shell_projection_revision =
                         client.shell_projection_revision.saturating_add(1);
@@ -718,7 +736,18 @@ impl HeadlessServer {
                         continue;
                     };
                     let mut state_framed = projection_framed.unwrap_or_default();
-                    state_framed.reserve_exact(completion_framed.len() + snapshot_framed.len());
+                    // State frames replace each other, so each one carries the current list.
+                    if unplaced_framed.is_none() && unplaced_revision.is_some() {
+                        unplaced_framed = Some(Self::framed_unplaced_terminals(
+                            &self.app,
+                            &self.client_shell_boot_id,
+                        ));
+                    }
+                    let unplaced_bytes = unplaced_framed.as_deref().unwrap_or_default();
+                    state_framed.reserve_exact(
+                        unplaced_bytes.len() + completion_framed.len() + snapshot_framed.len(),
+                    );
+                    state_framed.extend_from_slice(unplaced_bytes);
                     state_framed.extend_from_slice(&completion_framed);
                     state_framed.extend_from_slice(&snapshot_framed);
                     if writer.control.send_state(state_framed).is_err() {
@@ -728,6 +757,7 @@ impl HeadlessServer {
                     client.shell_snapshot = Some(candidate);
                     client.shell_agent_completions = Some(completions);
                     client.shell_agent_view = agent_view;
+                    client.shell_unplaced_revision = unplaced_revision;
                 }
                 shell_projection_revision = client.shell_projection_revision;
                 if !client.shell_surface_active {

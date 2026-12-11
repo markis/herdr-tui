@@ -279,6 +279,9 @@ pub enum ResponseResult {
         active: bool,
         projection_revision: u64,
     },
+    UnplacedTerminalList {
+        terminals: Vec<super::terminals::UnplacedTerminalInfo>,
+    },
     Ok {},
 }
 
