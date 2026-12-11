@@ -191,6 +191,7 @@ mod tests {
 
     fn empty_snapshot() -> SessionSnapshot {
         SessionSnapshot {
+            shared_layout: None,
             version: SNAPSHOT_VERSION,
             workspaces: vec![],
             active: None,

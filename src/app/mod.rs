@@ -23,6 +23,7 @@ mod mirror;
 mod popup;
 mod runtime;
 mod session;
+mod shared_source;
 pub mod state;
 mod tab_bar_status;
 mod terminal_targets;
@@ -487,6 +488,20 @@ impl App {
                 false,
             );
         }
+        // With sharing on, the document holds the layout; saved workspaces only seed or import.
+        #[cfg(unix)]
+        let sharing =
+            policy.restore_session && config.core.share_layout && crate::core_backend::enabled();
+        #[cfg(not(unix))]
+        let sharing = false;
+        let mut snapshot = snapshot;
+        let shared_saved = snapshot.as_mut().filter(|_| sharing).map(|snap| {
+            (
+                std::mem::take(&mut snap.workspaces),
+                snap.active.take(),
+                snap.shared_layout.take(),
+            )
+        });
         let session_writer = Arc::new(std::sync::Mutex::new(crate::persist::SessionWriter::new(
             policy.restore_session && snapshot.is_none(),
         )));
@@ -527,9 +542,9 @@ impl App {
         if policy.restore_session && crate::core_backend::enabled() {
             remove_finished_core_records(&restored_terminal_runtimes);
         }
-        // Restored native workspaces come first; mirrored ones are added as the document arrives.
+        // The watch is registered before the start-up read, so no later change is missed.
         #[cfg(unix)]
-        if policy.restore_session && crate::core_backend::enabled() && config.core.share_layout {
+        if sharing {
             crate::shared_layout::sync::start(event_tx.clone());
         }
 
@@ -774,6 +789,17 @@ impl App {
         };
         app.configure_tab_bar_status(&config.ui.tab_bar_right, &config.ui.tab_bar_right_separator);
         app.configure_window_title(&config.ui.window_title);
+        if sharing {
+            let (saved, active, private) = shared_saved.unwrap_or_default();
+            app.start_shared_layout(saved, active, private);
+            app.last_focus = app.state.active.and_then(|idx| {
+                let pane_id = app.state.workspaces.get(idx)?.focused_pane_id()?;
+                Some((idx, pane_id))
+            });
+            if app.state.active.is_some() {
+                app.state.mode = state::Mode::Terminal;
+            }
+        }
         app.refresh_restored_workspace_git_metadata();
         Ok(app)
     }

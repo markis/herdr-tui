@@ -4,6 +4,7 @@
 pub(crate) mod doc;
 pub(crate) mod ops;
 mod reconcile;
+pub(crate) mod source;
 #[cfg(unix)]
 pub(crate) mod sync;
 pub(crate) mod validate;

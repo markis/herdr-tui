@@ -1,6 +1,7 @@
 //! The write loop: read with version, apply intents to the fresh value, validate, write with
 //! that version, and on a conflict start again from a fresh read.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -351,6 +352,8 @@ pub(crate) struct TerminalSpec {
     pub shell_mode: crate::config::ShellModeConfig,
     /// The public workspace, tab and pane ids the pane will have.
     pub identity: PaneIdentity,
+    /// The terminal's `herdr.terminal` label.
+    pub key: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -365,6 +368,19 @@ pub(crate) trait SharedBackend: DocStore + Send {
     fn run_terminal(&mut self, spec: &TerminalSpec) -> Result<String, String>;
     /// Ends and removes a terminal, whoever started it.
     fn kill_terminal(&mut self, address: &str);
+    /// This session's live terminals by `herdr.terminal` key, for panes saved with a key.
+    fn live_terminals(&mut self) -> Result<HashMap<String, LiveTerminal>, String> {
+        Ok(HashMap::new())
+    }
+    /// Labels a terminal kept from a saved pane for the space and tab it now sits in.
+    fn place_terminal(&mut self, _address: &str, _key: &str, _space: &str, _tab: &str) {}
+}
+
+/// A running terminal a saved pane can take back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LiveTerminal {
+    pub address: String,
+    pub pid: Option<u32>,
 }
 
 /// A drag's new ratios, written once the drag has settled.
@@ -388,6 +404,16 @@ pub(crate) struct SharedWrites {
     pub pending_resize: Option<PendingResize>,
     /// Identities promised to nodes the next write adds.
     pub reserved: super::Reservations,
+    /// Saved workspaces left out of the document until `herdr layout import`.
+    pub pending_import: Vec<crate::persist::WorkspaceSnapshot>,
+    /// Saved workspaces whose fate waits for the first document read, which failed at start.
+    pub startup_saved: Option<Vec<crate::persist::WorkspaceSnapshot>>,
+    /// Private pane data waiting for its pane to be attached, by terminal address.
+    pub private: HashMap<String, crate::persist::SharedPaneSnapshot>,
+    /// The saved view (active space, tabs, focus, zoom) to apply once after start.
+    pub view: Option<crate::persist::SharedLayoutSnapshot>,
+    /// Workspaces whose creation events the caller emits itself.
+    pub announced_by_caller: std::collections::HashSet<String>,
 }
 
 #[cfg(unix)]
@@ -434,6 +460,7 @@ impl SharedBackend for CoreBackend {
             crate::core_backend::SharedPlacement {
                 space: &spec.space,
                 tab: &spec.tab,
+                key: &spec.key,
             },
         )
         .map_err(|err| err.to_string())
@@ -442,6 +469,30 @@ impl SharedBackend for CoreBackend {
     fn kill_terminal(&mut self, address: &str) {
         if let Err(err) = crate::core_backend::kill_terminal(address) {
             tracing::warn!(address, %err, "cannot end a shared herdr-core terminal");
+        }
+    }
+
+    fn live_terminals(&mut self) -> Result<HashMap<String, LiveTerminal>, String> {
+        let terminals = crate::core_backend::session_terminals().map_err(|err| err.to_string())?;
+        Ok(terminals
+            .into_iter()
+            .filter(|terminal| terminal.live && !terminal.key.is_empty())
+            .map(|terminal| {
+                (
+                    terminal.key,
+                    LiveTerminal {
+                        address: terminal.address,
+                        pid: terminal.pid,
+                    },
+                )
+            })
+            .collect())
+    }
+
+    fn place_terminal(&mut self, address: &str, key: &str, space: &str, tab: &str) {
+        let placement = crate::core_backend::SharedPlacement { space, tab, key };
+        if let Err(err) = crate::core_backend::label_shared_terminal(address, key, placement) {
+            tracing::warn!(address, %err, "cannot label a kept herdr-core terminal");
         }
     }
 }

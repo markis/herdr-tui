@@ -94,7 +94,7 @@ pub struct WorkspaceInfo {
     pub tokens: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<WorkspaceWorktreeInfo>,
-    /// Mirrored read-only from herdr-app's layout: its structure cannot be changed here.
+    /// Lives in herdr-app's shared layout document (`[core] share_layout`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mirrored: bool,
 }

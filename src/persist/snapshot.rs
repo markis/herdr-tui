@@ -26,6 +26,66 @@ pub struct SessionSnapshot {
     pub sidebar_section_split: Option<f32>,
     #[serde(default)]
     pub collapsed_space_keys: std::collections::HashSet<String>,
+    /// herdr's private side of the shared layout; the layout itself is herdr-app's document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_layout: Option<SharedLayoutSnapshot>,
+}
+
+/// Private per-device and per-pane data of the shared layout, keyed by document ids and
+/// terminal addresses.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SharedLayoutSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_space: Option<String>,
+    /// By space id.
+    #[serde(default)]
+    pub spaces: std::collections::BTreeMap<String, SharedSpaceSnapshot>,
+    /// By tab id.
+    #[serde(default)]
+    pub tabs: std::collections::BTreeMap<String, SharedTabSnapshot>,
+    /// By terminal address.
+    #[serde(default)]
+    pub panes: std::collections::BTreeMap<String, SharedPaneSnapshot>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SharedSpaceSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_tab: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SharedTabSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<usize>,
+    /// The focused block's id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<String>,
+    #[serde(default)]
+    pub zoomed: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SharedPaneSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<usize>,
+    /// The terminal's `herdr.terminal` label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_agent_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_session: Option<PaneAgentSessionSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_resume: Option<PaneAgentResumeSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_argv: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_pid: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -48,7 +108,7 @@ pub struct TabHistorySnapshot {
     pub panes: HashMap<u32, PaneHistorySnapshot>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceSnapshot {
     #[serde(default)]
     pub id: Option<String>,
@@ -68,6 +128,10 @@ pub struct WorkspaceSnapshot {
     pub tabs: Vec<TabSnapshot>,
     #[serde(default)]
     pub active_tab: usize,
+    /// Set on the copy of a shared space kept for when sharing is off; such a workspace is
+    /// never imported into the document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_space: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -83,7 +147,7 @@ struct LegacyWorkspaceSnapshot {
     root_pane: Option<u32>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TabSnapshot {
     #[serde(default)]
     pub custom_name: Option<String>,
@@ -96,7 +160,7 @@ pub struct TabSnapshot {
     pub root_pane: Option<u32>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PaneSnapshot {
     pub cwd: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -142,7 +206,7 @@ pub struct PaneHistorySnapshot {
 }
 
 /// Serializable BSP tree.
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum LayoutSnapshot {
     Pane(u32),
     Split {
@@ -153,7 +217,7 @@ pub enum LayoutSnapshot {
     },
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum DirectionSnapshot {
     Horizontal,
     Vertical,
@@ -182,6 +246,7 @@ impl From<LegacyWorkspaceSnapshot> for WorkspaceSnapshot {
             next_public_tab_number: 0,
             tabs: vec![tab],
             active_tab: 0,
+            shared_space: None,
         }
     }
 }
@@ -202,6 +267,8 @@ struct RawSessionSnapshot {
     sidebar_section_split: Option<f32>,
     #[serde(default)]
     collapsed_space_keys: std::collections::HashSet<String>,
+    #[serde(default)]
+    shared_layout: Option<SharedLayoutSnapshot>,
 }
 
 fn migrate_snapshot(raw: RawSessionSnapshot) -> Result<SessionSnapshot, String> {
@@ -217,6 +284,7 @@ fn migrate_snapshot(raw: RawSessionSnapshot) -> Result<SessionSnapshot, String> 
         sidebar_width: raw.sidebar_width,
         sidebar_section_split: raw.sidebar_section_split,
         collapsed_space_keys: raw.collapsed_space_keys,
+        shared_layout: raw.shared_layout,
     })
 }
 
@@ -277,33 +345,93 @@ pub fn capture(
     active: Option<usize>,
     selected: usize,
 ) -> SessionSnapshot {
-    // Mirrored workspaces come back from herdr-app's document, not from this file.
-    let native_index = |index: usize| {
-        workspaces
-            .get(index)
-            .filter(|workspace| !workspace.is_mirrored())
-            .map(|_| {
-                workspaces[..index]
-                    .iter()
-                    .filter(|ws| !ws.is_mirrored())
-                    .count()
-            })
-    };
-    let natives = workspaces.iter().filter(|ws| !ws.is_mirrored()).count();
-    let fallback = (natives > 0).then_some(0);
     SessionSnapshot {
         version: SNAPSHOT_VERSION,
         workspaces: workspaces
             .iter()
-            .filter(|workspace| !workspace.is_mirrored())
             .map(|workspace| capture_workspace(workspace, terminals, terminal_runtimes))
             .collect(),
-        active: active.and_then(|active| native_index(active).or(fallback)),
-        selected: native_index(selected).unwrap_or(0),
+        active,
+        selected,
         sidebar_width: None,
         sidebar_section_split: None,
         collapsed_space_keys: std::collections::HashSet::new(),
+        shared_layout: None,
     }
+}
+
+/// The private side of the shared layout: view state by document id and per-pane data by
+/// terminal address. `captured` is `capture`'s output for the same workspaces.
+pub fn capture_shared(
+    workspaces: &[Workspace],
+    captured: &[WorkspaceSnapshot],
+    terminal_runtimes: &TerminalRuntimeRegistry,
+    active: Option<usize>,
+) -> SharedLayoutSnapshot {
+    let mut shared = SharedLayoutSnapshot {
+        active_space: active
+            .and_then(|index| workspaces.get(index)?.mirror.as_ref())
+            .map(|mirror| mirror.key.clone()),
+        ..SharedLayoutSnapshot::default()
+    };
+    for (ws, snapshot) in workspaces.iter().zip(captured) {
+        let Some(mirror) = ws.mirror.as_ref() else {
+            continue;
+        };
+        shared.spaces.insert(
+            mirror.key.clone(),
+            SharedSpaceSnapshot {
+                workspace_id: Some(ws.id.clone()),
+                active_tab: mirror.tabs.get(ws.active_tab).map(|tab| tab.key.clone()),
+            },
+        );
+        for ((tab, mirror_tab), tab_snapshot) in
+            ws.tabs.iter().zip(&mirror.tabs).zip(&snapshot.tabs)
+        {
+            let focused = tab.layout.focused();
+            shared.tabs.insert(
+                mirror_tab.key.clone(),
+                SharedTabSnapshot {
+                    number: Some(tab.number),
+                    focus: mirror_tab
+                        .panes
+                        .iter()
+                        .find(|pane| pane.pane_id == focused)
+                        .map(|pane| pane.key.clone()),
+                    zoomed: tab.zoomed,
+                },
+            );
+            for pane in &mirror_tab.panes {
+                let crate::shared_layout::LeafKind::Terminal { address } = &pane.kind else {
+                    continue;
+                };
+                let Some(saved) = tab_snapshot.panes.get(&pane.pane_id.raw()) else {
+                    continue;
+                };
+                let key = tab
+                    .terminal_id(pane.pane_id)
+                    .and_then(|id| terminal_runtimes.get(id))
+                    .and_then(|runtime| runtime.core_shared_identity())
+                    .map(|(_, key)| key)
+                    .filter(|key| !key.is_empty())
+                    .map(str::to_owned);
+                shared.panes.insert(
+                    address.clone(),
+                    SharedPaneSnapshot {
+                        number: ws.public_pane_numbers.get(&pane.pane_id).copied(),
+                        key,
+                        agent_name: saved.agent_name.clone(),
+                        managed_agent_kind: saved.managed_agent_kind.clone(),
+                        agent_session: saved.agent_session.clone(),
+                        agent_resume: saved.agent_resume.clone(),
+                        launch_argv: saved.launch_argv.clone(),
+                        core_pid: saved.core_pid,
+                    },
+                );
+            }
+        }
+    }
+    shared
 }
 
 fn capture_workspace(
@@ -339,6 +467,7 @@ fn capture_workspace(
         next_public_tab_number: ws.next_public_tab_number,
         tabs,
         active_tab: ws.active_tab,
+        shared_space: ws.mirror.as_ref().map(|mirror| mirror.key.clone()),
     }
 }
 
@@ -455,7 +584,6 @@ pub fn capture_history(
         layout_fingerprint: layout_fingerprint(snapshot),
         workspaces: workspaces
             .iter()
-            .filter(|workspace| !workspace.is_mirrored())
             .map(|workspace| WorkspaceHistorySnapshot {
                 tabs: workspace
                     .tabs
@@ -704,6 +832,7 @@ mod tests {
     #[test]
     fn round_trip_empty_session() {
         let snap = SessionSnapshot {
+            shared_layout: None,
             version: SNAPSHOT_VERSION,
             workspaces: vec![],
             active: None,
@@ -775,7 +904,9 @@ mod tests {
         );
 
         let snap = SessionSnapshot {
+            shared_layout: None,
             workspaces: vec![WorkspaceSnapshot {
+                shared_space: None,
                 id: Some("wproj".to_string()),
                 custom_name: Some("pi-mono".to_string()),
                 identity_cwd: PathBuf::from("/home/can/Projects/herdr"),
@@ -1479,8 +1610,10 @@ mod tests {
         );
 
         let snap = SessionSnapshot {
+            shared_layout: None,
             version: SNAPSHOT_VERSION,
             workspaces: vec![WorkspaceSnapshot {
+                shared_space: None,
                 id: Some("test-ws".to_string()),
                 custom_name: Some("fallback test".to_string()),
                 identity_cwd: PathBuf::from("/tmp"),

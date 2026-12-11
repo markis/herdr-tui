@@ -1055,9 +1055,9 @@ pub struct CoreConfig {
     /// Run panes in herdr-core (hc) terminals instead of local PTYs. Read at server start;
     /// `HERDR_CORE_BACKEND=1` or `0` overrides it. Default: false.
     pub enabled: bool,
-    /// Share herdr-app's layout (the core's `herdr-app` document) as mirrored workspaces whose
-    /// structural edits are written back. Only used when panes run on herdr-core. Read at server
-    /// start. Default: false.
+    /// Keep every workspace in herdr-app's layout (the core's `herdr-app` document), shared
+    /// both ways; session.json then keeps only private data. Only used when panes run on
+    /// herdr-core. Read at server start. Default: false.
     pub share_layout: bool,
 }
 

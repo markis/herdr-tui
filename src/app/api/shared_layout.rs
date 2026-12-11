@@ -36,6 +36,15 @@ impl App {
         id: &str,
         method: &Method,
     ) -> Option<String> {
+        if let Method::LayoutApply(params) = method {
+            if self.layout_is_shared() && params.tab_id.is_none() && params.workspace_id.is_none() {
+                return Some(encode_error(
+                    id.to_owned(),
+                    "mirrored_layout",
+                    "cannot apply a layout as a new workspace while the layout is shared",
+                ));
+            }
+        }
         let target = self.structural_target(method)?;
         let mirrored = target
             .workspaces
@@ -270,7 +279,7 @@ impl App {
     }
 
     /// Writes an intent that places a terminal started for it; a failed write ends it.
-    fn write_placing(&mut self, intent: Intent) -> Result<(), String> {
+    pub(crate) fn write_placing(&mut self, intent: Intent) -> Result<(), String> {
         let address = intent.new_terminal().map(str::to_owned);
         let outcome = match self.write_shared(vec![intent.clone()]) {
             Ok(written) => match written.dropped.iter().find(|d| d.intent == intent) {
@@ -420,7 +429,7 @@ impl App {
 
     // Each argument is a distinct part of the terminal's launch.
     #[allow(clippy::too_many_arguments)]
-    fn terminal_spec(
+    pub(crate) fn terminal_spec(
         &self,
         cwd: PathBuf,
         env: Vec<(String, String)>,
@@ -439,14 +448,23 @@ impl App {
             tab: tab.to_owned(),
             default_shell: self.state.default_shell.clone(),
             shell_mode: self.state.shell_mode,
+            key: ops::fresh_id("hk_"),
         }
     }
 
-    fn run_shared_terminal(&mut self, spec: &TerminalSpec) -> Result<String, String> {
-        match self.shared_layout.backend.as_mut() {
-            Some(backend) => backend.run_terminal(spec),
-            None => Err("layout sharing is off".into()),
-        }
+    pub(crate) fn run_shared_terminal(&mut self, spec: &TerminalSpec) -> Result<String, String> {
+        let address = match self.shared_layout.backend.as_mut() {
+            Some(backend) => backend.run_terminal(spec)?,
+            None => return Err("layout sharing is off".into()),
+        };
+        self.shared_layout.private.insert(
+            address.clone(),
+            crate::persist::SharedPaneSnapshot {
+                key: Some(spec.key.clone()),
+                ..Default::default()
+            },
+        );
+        Ok(address)
     }
 
     fn focus_shared_pane(&mut self, ws_idx: usize, tab_idx: usize, pane_id: PaneId) {

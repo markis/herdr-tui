@@ -99,8 +99,6 @@ pub(crate) enum Intent {
     CloseTab {
         tab: String,
     },
-    // No TUI call creates a bare space yet: `workspace.create`'s endpoint shape is frozen.
-    #[allow(dead_code)]
     NewSpace {
         space: String,
         name: String,
@@ -119,6 +117,15 @@ pub(crate) enum Intent {
     },
     CloseSpace {
         space: String,
+    },
+    /// herdr's worktree grouping, kept in the space's own fields.
+    SetSpaceWorktree {
+        space: String,
+        worktree: Option<crate::workspace::WorktreeSpaceMembership>,
+    },
+    /// Spaces built from saved workspaces, each added only if its source is not in yet.
+    AppendSpaces {
+        spaces: Vec<Value>,
     },
 }
 
@@ -357,6 +364,15 @@ impl Intent {
                 let space_idx = space_index(doc, space)?;
                 spaces_mut(doc)?.remove(space_idx);
                 Ok(())
+            }
+            Intent::SetSpaceWorktree { space, worktree } => {
+                let space_idx = space_index(doc, space)?;
+                let space = object_mut(&mut spaces_mut(doc)?[space_idx])?;
+                super::source::set_space_worktree(space, worktree.as_ref());
+                Ok(())
+            }
+            Intent::AppendSpaces { spaces } => {
+                super::source::append_spaces(doc, spaces).map_err(refused)
             }
         }
     }
@@ -845,6 +861,11 @@ fn move_pane(
 }
 
 /// The node with this id anywhere in the document's tab trees.
+/// The space with this id, if the document has it.
+pub(crate) fn find_space_value<'a>(doc: &'a Value, id: &str) -> Option<&'a Value> {
+    spaces(doc).iter().find(|space| node_id(space) == Some(id))
+}
+
 pub(crate) fn find_node_value<'a>(doc: &'a Value, id: &str) -> Option<&'a Value> {
     let place = find_node(doc, id).ok()?;
     node_at(doc, &place).ok()

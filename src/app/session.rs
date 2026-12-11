@@ -5,12 +5,27 @@ use super::{App, SESSION_SAVE_DEBOUNCE};
 enum SessionSaveJob {
     Clear,
     Save {
-        snapshot: crate::persist::SessionSnapshot,
+        snapshot: Box<crate::persist::SessionSnapshot>,
         history: Option<crate::persist::SessionHistorySnapshot>,
     },
 }
 
+/// What a save would write, for tests.
+#[cfg(test)]
+pub(crate) enum SessionSaveJobView {
+    Clear,
+    Save(Box<crate::persist::SessionSnapshot>),
+}
+
 impl App {
+    #[cfg(test)]
+    pub(crate) fn saved_view(&self) -> SessionSaveJobView {
+        match self.capture_session_save_job() {
+            SessionSaveJob::Clear => SessionSaveJobView::Clear,
+            SessionSaveJob::Save { snapshot, .. } => SessionSaveJobView::Save(snapshot),
+        }
+    }
+
     pub(super) fn schedule_session_save(&mut self) {
         if self.policy.persist_session {
             self.pane_exit_checkpoint_pending = false;
@@ -38,16 +53,28 @@ impl App {
     }
 
     fn capture_session_save_job(&self) -> SessionSaveJob {
-        if self.state.workspaces.iter().all(|ws| ws.is_mirrored()) {
+        let shared = self.layout_is_shared();
+        if !shared && self.state.workspaces.is_empty() {
             SessionSaveJob::Clear
         } else {
-            let snapshot = crate::persist::capture(
+            let mut snapshot = crate::persist::capture(
                 &self.state.workspaces,
                 &self.state.terminals,
                 &self.terminal_runtimes,
                 self.state.active,
                 self.state.selected,
             );
+            if shared {
+                // The copies of shared spaces stay as the layout for when sharing is off;
+                // workspaces not imported yet are kept as they were.
+                snapshot.shared_layout = Some(self.capture_shared_private(&snapshot.workspaces));
+                snapshot
+                    .workspaces
+                    .extend(self.shared_layout.pending_import.iter().cloned());
+                if let Some(saved) = &self.shared_layout.startup_saved {
+                    snapshot.workspaces.extend(saved.iter().cloned());
+                }
+            }
             let history = self.persist_pane_history.then(|| {
                 crate::persist::capture_history(
                     &snapshot,
@@ -55,7 +82,10 @@ impl App {
                     &self.terminal_runtimes,
                 )
             });
-            SessionSaveJob::Save { snapshot, history }
+            SessionSaveJob::Save {
+                snapshot: Box::new(snapshot),
+                history,
+            }
         }
     }
 

@@ -149,9 +149,13 @@ pub(crate) fn public_tab_id_for_number(workspace_id: &str, tab_number: usize) ->
 }
 
 pub(crate) fn reserve_workspace_ids(workspaces: &[Workspace]) {
-    let Some(next) = workspaces
-        .iter()
-        .filter_map(|workspace| public_workspace_number(&workspace.id))
+    reserve_workspace_id_values(workspaces.iter().map(|workspace| workspace.id.as_str()));
+}
+
+/// Keeps generated workspace ids clear of these ids.
+pub(crate) fn reserve_workspace_id_values<'a>(ids: impl Iterator<Item = &'a str>) {
+    let Some(next) = ids
+        .filter_map(public_workspace_number)
         .max()
         .and_then(|max| u64::try_from(max.checked_add(1)?).ok())
     else {

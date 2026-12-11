@@ -165,14 +165,14 @@ Stages:
 
 1. **Read-only mirror**: done 2026-12-11. herdr-app spaces appear as workspaces marked `⇄`, terminals attach by address, other block types are placeholders.
 2. **Writes on shared workspaces**: done 2026-12-11. Split, close, rename, swap, move and resize for panes; new, rename, move and close for tabs; rename, move and close for spaces. Panes the TUI starts there carry herdr's pane environment and herdr-app's labels. Checked by tests playing herdr-app against an isolated core (including a concurrent foreign write), by decoding 24 TUI-written documents with herdr-app's own document types, and by hand through the TUI. Not yet run against the real herdr-app.
-3. **TUI workspaces live in the document**: seeding an empty document, `herdr layout import`, `workspace create` making a shared space, `herdr server detach`, and the "Unassigned" group. Not started.
+3. **TUI workspaces live in the document**: part A done 2026-12-11. With sharing on, every workspace is a space: `workspace create` and `worktree create/open` write a space (worktree grouping kept in the space's `herdr_tui` field), an empty document is seeded from session.json (kept terminals taken back by their `herdr.terminal` key), saved workspaces beside a document that has spaces wait for `herdr layout import`, and session.json keeps only private data plus a marked copy of the layout for when sharing is off. The API's `mirrored` flag now means "lives in the shared document"; the sidebar marker is gone. Not started: `herdr server detach` and the "Unassigned" group.
 4. **Remote machines.** Not started.
 
-Known limits of stages 1 and 2:
+Known limits of stages 1 to 3:
 
 - Panes herdr-app starts have no `HERDR_PANE_ID`, `HERDR_SOCKET_PATH` or `HERDR_ENV`. Screen and process detection work there, but agent hook integrations, `herdr pane current` and the herdr skill do not. Only panes the TUI starts are fully integrated.
 - A drag resize is written once, 300 ms after it settles.
-- `layout.apply`, plugin panes other than popups, worktree removal and block moves that mix native and shared workspaces are refused in shared workspaces.
+- `layout.apply` (including into a new workspace), plugin panes other than popups, worktree removal and block moves are refused while the layout is shared.
 - A herdr-app stack shows as one placeholder; its terminals are not attached.
 - The validator does not check herdr-app's look fields (colors, borders, padding); the TUI never writes those.
 

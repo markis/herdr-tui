@@ -1304,6 +1304,7 @@ impl App {
             Method::PluginPaneClose(params) => {
                 return self.handle_plugin_pane_close(request.id, params);
             }
+            Method::LayoutImport(_) => return self.handle_layout_import(request.id),
             _ => {
                 return responses::encode_error(
                     request.id,

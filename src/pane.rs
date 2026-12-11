@@ -4164,6 +4164,15 @@ impl PaneRuntime {
         }
     }
 
+    /// The core address and `herdr.terminal` key of any core terminal, shared ones included.
+    pub(crate) fn core_shared_identity(&self) -> Option<(&str, &str)> {
+        match &self.io {
+            #[cfg(unix)]
+            PaneRuntimeIo::Core(core) => Some((core.address(), core.key())),
+            _ => None,
+        }
+    }
+
     /// The core terminal's program pid, 0 while core has lost it; None off the core backend.
     pub(crate) fn core_program_pid(&self) -> Option<u32> {
         match &self.io {

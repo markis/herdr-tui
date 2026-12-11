@@ -65,13 +65,15 @@ impl App {
             Ok(env) => env,
             Err((code, message)) => return encode_error(id, &code, message),
         };
-        match self.create_workspace_with_launch_env(cwd, params.focus, extra_env) {
+        let created = if self.layout_is_shared() {
+            self.create_shared_workspace(cwd, params.focus, extra_env, params.label.clone())
+        } else {
+            self.create_workspace_with_launch_env(cwd, params.focus, extra_env)
+        };
+        match created {
             Ok(index) => {
-                if let Some(label) = params.label {
-                    if let Some(workspace) = self.state.workspaces.get_mut(index) {
-                        workspace.set_custom_name(label);
-                        crate::logging::workspace_renamed(&workspace.id);
-                    }
+                if let Some(label) = params.label.filter(|_| !self.layout_is_shared()) {
+                    self.set_workspace_label(index, label);
                 }
                 self.emit_workspace_open_events(index);
                 encode_success(

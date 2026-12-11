@@ -485,25 +485,48 @@ fn unavailable_restored_terminal(
     terminal.restore_error = Some(reason);
     if let Some(pane) = pane {
         terminal.manual_label = pane.label.clone();
-        terminal.launch_argv = pane.launch_argv.clone();
-        if let Some(session) = restored_terminal_agent_session(pane.agent_session.as_ref(), false) {
-            terminal.set_persisted_agent_session(session);
-        }
-        if let Some(resume) = saved_reported_resume(pane) {
-            terminal.restore_reported_resume(reported_resume_from_snapshot(resume));
-        }
-        match (
-            pane.agent_name.as_ref(),
-            pane.managed_agent_kind
-                .as_deref()
-                .and_then(crate::detect::parse_canonical_agent_label),
-        ) {
-            (Some(name), Some(agent)) => terminal.restore_managed_agent(name.clone(), agent),
-            (Some(name), None) => terminal.set_agent_name(name.clone()),
-            _ => {}
-        }
+        restore_pane_private_fields(
+            &mut terminal,
+            &super::snapshot::SharedPaneSnapshot {
+                agent_name: pane.agent_name.clone(),
+                managed_agent_kind: pane.managed_agent_kind.clone(),
+                agent_session: pane.agent_session.clone(),
+                agent_resume: pane.agent_resume.clone(),
+                launch_argv: pane.launch_argv.clone(),
+                ..Default::default()
+            },
+        );
     }
     terminal
+}
+
+/// Puts a saved pane's agent session reference, resume command, agent name and launch argv
+/// back on its terminal.
+pub(crate) fn restore_pane_private_fields(
+    terminal: &mut TerminalState,
+    pane: &super::snapshot::SharedPaneSnapshot,
+) {
+    terminal.launch_argv = pane.launch_argv.clone();
+    if let Some(session) = restored_terminal_agent_session(pane.agent_session.as_ref(), false) {
+        terminal.set_persisted_agent_session(session);
+    }
+    if let Some(resume) = pane
+        .agent_resume
+        .as_ref()
+        .filter(|resume| crate::agent_resume::validate_resume_argv(&resume.argv).is_ok())
+    {
+        terminal.restore_reported_resume(reported_resume_from_snapshot(resume));
+    }
+    match (
+        pane.agent_name.as_ref(),
+        pane.managed_agent_kind
+            .as_deref()
+            .and_then(crate::detect::parse_canonical_agent_label),
+    ) {
+        (Some(name), Some(agent)) => terminal.restore_managed_agent(name.clone(), agent),
+        (Some(name), None) => terminal.set_agent_name(name.clone()),
+        _ => {}
+    }
 }
 
 pub(crate) fn restored_worktree_space_membership(
@@ -1614,8 +1637,10 @@ mod tests {
     async fn restore_carries_persisted_agent_session_metadata() {
         let cwd = std::env::current_dir().unwrap();
         let snapshot = SessionSnapshot {
+            shared_layout: None,
             version: super::super::snapshot::SNAPSHOT_VERSION,
             workspaces: vec![WorkspaceSnapshot {
+                shared_space: None,
                 id: Some("workspace".into()),
                 custom_name: None,
                 identity_cwd: cwd.clone(),
@@ -1697,8 +1722,10 @@ mod tests {
     async fn restore_preserves_public_id_mapping_after_pane_id_remap() {
         let cwd = std::env::current_dir().unwrap();
         let snapshot = SessionSnapshot {
+            shared_layout: None,
             version: super::super::snapshot::SNAPSHOT_VERSION,
             workspaces: vec![WorkspaceSnapshot {
+                shared_space: None,
                 id: Some("w1".into()),
                 custom_name: None,
                 identity_cwd: cwd.clone(),
@@ -1818,8 +1845,10 @@ mod tests {
             core_pid: None,
         };
         let snapshot = SessionSnapshot {
+            shared_layout: None,
             version: super::super::snapshot::SNAPSHOT_VERSION,
             workspaces: vec![WorkspaceSnapshot {
+                shared_space: None,
                 id: Some("w1".into()),
                 custom_name: None,
                 identity_cwd: cwd.clone(),
@@ -1903,6 +1932,7 @@ mod tests {
     fn legacy_restore_precomputes_missing_public_pane_numbers() {
         let cwd = std::env::current_dir().unwrap();
         let snapshot = WorkspaceSnapshot {
+            shared_space: None,
             id: Some("w1".into()),
             custom_name: None,
             identity_cwd: cwd,
@@ -1940,8 +1970,10 @@ mod tests {
     async fn native_agent_restore_defers_runtime_launch() {
         let cwd = std::env::current_dir().unwrap();
         let snapshot = SessionSnapshot {
+            shared_layout: None,
             version: super::super::snapshot::SNAPSHOT_VERSION,
             workspaces: vec![WorkspaceSnapshot {
+                shared_space: None,
                 id: Some("workspace".into()),
                 custom_name: None,
                 identity_cwd: cwd.clone(),
@@ -2300,8 +2332,10 @@ mod tests {
             }],
         };
         let snapshot = SessionSnapshot {
+            shared_layout: None,
             version: super::super::snapshot::SNAPSHOT_VERSION,
             workspaces: vec![WorkspaceSnapshot {
+                shared_space: None,
                 id: Some("workspace".into()),
                 custom_name: None,
                 identity_cwd: cwd,

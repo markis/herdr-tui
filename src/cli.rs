@@ -134,6 +134,7 @@ pub fn maybe_run(args: &[String]) -> std::io::Result<CommandOutcome> {
         "plugin" => plugin::run_plugin_command(&args[2..])?,
         "integration" => integration::run_integration_command(&args[2..])?,
         "session" => run_session_command(&args[2..])?,
+        "layout" => run_layout_command(&args[2..])?,
         _ => return Ok(CommandOutcome::NotCli),
     };
 
@@ -746,6 +747,26 @@ pub(super) fn print_response(response: &serde_json::Value) -> std::io::Result<i3
 }
 
 /// Sends a parsed request and prints its JSON response; parse failures never connect.
+const LAYOUT_USAGE: &str = "usage: herdr layout import\n\n\
+  import  add the saved workspaces that are not in herdr-app's shared layout yet";
+
+fn run_layout_command(args: &[String]) -> std::io::Result<i32> {
+    match args {
+        [command] if command == "import" => run_json_request(Ok(Request {
+            id: "cli:layout:import".into(),
+            method: Method::LayoutImport(crate::api::schema::EmptyParams {}),
+        })),
+        [flag] if flag == "--help" || flag == "-h" => {
+            println!("{LAYOUT_USAGE}");
+            Ok(0)
+        }
+        _ => {
+            eprintln!("{LAYOUT_USAGE}");
+            Ok(2)
+        }
+    }
+}
+
 fn run_json_request(request: Result<Request, projection::ParseError>) -> std::io::Result<i32> {
     let request = match request {
         Ok(request) => request,

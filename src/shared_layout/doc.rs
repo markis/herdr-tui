@@ -36,6 +36,8 @@ pub(crate) struct SpaceView {
     pub folder: String,
     /// Never empty: a space without tabs gets one placeholder tab.
     pub tabs: Vec<TabView>,
+    /// herdr's own fields stored in the space.
+    pub fields: super::source::SpaceFields,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -168,6 +170,7 @@ fn decode_space(space: &Value, index: usize, keys: &mut UniqueKeys) -> SpaceView
             name: String::new(),
             folder: String::new(),
             tabs: vec![placeholder_tab(unsupported("a space is not a JSON object"))],
+            fields: Default::default(),
         };
     };
     let fields = (
@@ -184,6 +187,7 @@ fn decode_space(space: &Value, index: usize, keys: &mut UniqueKeys) -> SpaceView
                 name: String::new(),
                 folder: String::new(),
                 tabs: vec![placeholder_tab(unsupported(&format!("space {err}")))],
+                fields: Default::default(),
             };
         }
     };
@@ -213,6 +217,7 @@ fn decode_space(space: &Value, index: usize, keys: &mut UniqueKeys) -> SpaceView
         name,
         folder,
         tabs,
+        fields: super::source::space_fields(object),
     }
 }
 
@@ -223,6 +228,7 @@ pub(crate) fn unreadable_document(reason: &str) -> Vec<SpaceView> {
         name: "herdr-app".into(),
         folder: String::new(),
         tabs: vec![placeholder_tab(unsupported(reason))],
+        fields: Default::default(),
     }]
 }
 

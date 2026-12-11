@@ -12,11 +12,14 @@ mod writer;
 
 pub use self::io::{clear_history, load, load_history};
 pub use self::restore::restore;
+pub(crate) use self::restore::restore_pane_private_fields;
 pub(crate) use self::restore::restored_worktree_space_membership;
 #[cfg(unix)]
 pub use self::restore::{handoff_pane_aliases, restore_handoff};
 pub use self::snapshot::{
-    capture, capture_history, DirectionSnapshot, LayoutSnapshot, SessionHistorySnapshot,
-    SessionSnapshot, TabSnapshot, WorkspaceSnapshot,
+    capture, capture_history, capture_shared, DirectionSnapshot, LayoutSnapshot,
+    PaneAgentResumeSnapshot, PaneAgentSessionSnapshot, PaneSnapshot, SessionHistorySnapshot,
+    SessionSnapshot, SharedLayoutSnapshot, SharedPaneSnapshot, SharedSpaceSnapshot,
+    SharedTabSnapshot, TabSnapshot, WorkspaceSnapshot,
 };
 pub(crate) use self::writer::SessionWriter;

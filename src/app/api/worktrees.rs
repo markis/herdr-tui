@@ -126,10 +126,7 @@ impl App {
         );
         if let Some(label) = params.label {
             let workspace_id = self.public_workspace_id(ws_idx);
-            if let Some(ws) = self.state.workspaces.get_mut(ws_idx) {
-                ws.set_custom_name(label.clone());
-                crate::logging::workspace_renamed(&ws.id);
-            }
+            self.set_workspace_label(ws_idx, label.clone());
             if !created_workspace {
                 self.emit_event(EventEnvelope {
                     event: EventKind::WorkspaceRenamed,
@@ -380,6 +377,7 @@ impl App {
             false
         };
         if changed {
+            self.write_space_worktree(ws_idx);
             self.state.mark_session_dirty();
             if emit_update {
                 self.emit_workspace_updated(ws_idx);

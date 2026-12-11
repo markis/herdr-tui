@@ -377,6 +377,7 @@ impl AppState {
         let terminals = &mut self.terminals;
         let ws = &mut self.workspaces[ws_idx];
         ws.custom_name = (!space.name.is_empty()).then(|| space.name.clone());
+        ws.worktree_space = space.fields.worktree.clone();
         let cwd = folder_path(&space.folder);
         if ws.identity_cwd != cwd {
             ws.cached_auto_label = crate::workspace::fallback_label_from_cwd(&cwd);
@@ -453,6 +454,12 @@ impl AppState {
                 });
             numbers.insert(pane.pane_id, number);
         }
+        ws.next_public_pane_number = numbers
+            .values()
+            .map(|number| number + 1)
+            .max()
+            .unwrap_or(1)
+            .max(ws.next_public_pane_number);
         ws.public_pane_numbers = numbers;
         ws.mirror = Some(mirror);
     }
@@ -871,32 +878,114 @@ mod tests {
     }
 
     #[test]
-    fn mirrored_workspaces_are_not_saved_with_the_session() {
+    fn shared_workspaces_are_saved_as_copies_with_their_private_data() {
+        use crate::persist::{
+            PaneAgentResumeSnapshot, PaneAgentSessionSnapshot, SessionSnapshot, SharedPaneSnapshot,
+        };
+        let document = doc(vec![space(
+            "a",
+            "A",
+            vec![
+                tab("t1", "", vec![term("p1", "t1"), term("p2", "t2")]),
+                tab("t2", "", vec![term("p3", "t3")]),
+            ],
+        )]);
         let mut state = AppState::test_new();
-        state.workspaces = vec![Workspace::test_new("native")];
-        state.ensure_test_terminals();
-        apply(
-            &mut state,
-            doc(vec![space(
-                "a",
-                "A",
-                vec![tab("t1", "", vec![term("p1", "t1")])],
-            )]),
+        apply(&mut state, document.clone());
+        let private = SharedPaneSnapshot {
+            agent_name: Some("reviewer".into()),
+            managed_agent_kind: Some("opencode".into()),
+            agent_session: Some(PaneAgentSessionSnapshot {
+                source: "herdr:opencode".into(),
+                agent: "opencode".into(),
+                kind: crate::agent_resume::AgentSessionRefKind::Id,
+                value: "opencode-session".into(),
+            }),
+            agent_resume: Some(PaneAgentResumeSnapshot {
+                source: "herdr:opencode".into(),
+                agent: "opencode".into(),
+                argv: vec![
+                    "opencode".into(),
+                    "--session".into(),
+                    "opencode-session".into(),
+                ],
+            }),
+            launch_argv: Some(vec!["opencode".into()]),
+            ..SharedPaneSnapshot::default()
+        };
+        let pane_terminal = |state: &AppState, key: &str| {
+            let mirror = state.workspaces[0].mirror.as_ref().unwrap();
+            let (tab_idx, pane) = mirror
+                .tabs
+                .iter()
+                .enumerate()
+                .find_map(|(idx, tab)| Some((idx, tab.panes.iter().find(|p| p.key == key)?)))
+                .unwrap();
+            (
+                tab_idx,
+                pane.pane_id,
+                state.workspaces[0].tabs[tab_idx]
+                    .terminal_id(pane.pane_id)
+                    .unwrap()
+                    .clone(),
+            )
+        };
+        let (_, p2, terminal) = pane_terminal(&state, "p2");
+        crate::persist::restore_pane_private_fields(
+            state.terminals.get_mut(&terminal).unwrap(),
+            &private,
         );
-        state.switch_workspace(1);
-        let runtimes = crate::terminal::TerminalRuntimeRegistry::new();
-        let snapshot = crate::persist::capture(
-            &state.workspaces,
-            &state.terminals,
-            &runtimes,
-            state.active,
-            state.selected,
-        );
-        assert_eq!(snapshot.workspaces.len(), 1);
+        state.workspaces[0].tabs[0].layout.focus_pane(p2);
+        state.workspaces[0].tabs[0].zoomed = true;
+        state.workspaces[0].active_tab = 1;
+
+        let save = |state: &AppState| {
+            let runtimes = crate::terminal::TerminalRuntimeRegistry::new();
+            let mut snapshot = crate::persist::capture(
+                &state.workspaces,
+                &state.terminals,
+                &runtimes,
+                state.active,
+                state.selected,
+            );
+            snapshot.shared_layout = Some(crate::persist::capture_shared(
+                &state.workspaces,
+                &snapshot.workspaces,
+                &runtimes,
+                state.active,
+            ));
+            serde_json::to_value(&snapshot).unwrap()
+        };
+        let saved = save(&state);
+        // The copy of the shared space is marked, so it is never taken for a workspace to import.
+        assert_eq!(saved["workspaces"][0]["shared_space"], "a");
+        let shared = &saved["shared_layout"];
+        assert_eq!(shared["active_space"], "a");
+        assert_eq!(shared["spaces"]["a"]["active_tab"], "t2");
+        assert_eq!(shared["tabs"]["t1"]["focus"], "p2");
+        assert_eq!(shared["tabs"]["t1"]["zoomed"], true);
         assert_eq!(
-            snapshot.workspaces[0].custom_name.as_deref(),
-            Some("native")
+            shared["panes"]["t2"]["agent_session"]["value"],
+            "opencode-session"
         );
-        assert_eq!((snapshot.active, snapshot.selected), (Some(0), 0));
+        assert_eq!(shared["panes"]["t2"]["launch_argv"], json!(["opencode"]));
+        assert!(shared["panes"]["t1"].get("agent_session").is_none());
+
+        // Read back, the private data lands on the pane that has the same address.
+        let loaded: SessionSnapshot = serde_json::from_value(saved.clone()).unwrap();
+        let loaded_private = loaded.shared_layout.unwrap();
+        let mut again = AppState::test_new();
+        apply(&mut again, document);
+        let (_, _, terminal) = pane_terminal(&again, "p2");
+        crate::persist::restore_pane_private_fields(
+            again.terminals.get_mut(&terminal).unwrap(),
+            &loaded_private.panes["t2"],
+        );
+        let restored = save(&again);
+        assert_eq!(
+            restored["shared_layout"]["panes"],
+            saved["shared_layout"]["panes"]
+        );
+        assert!(loaded.workspaces[0].shared_space.is_some());
     }
 }

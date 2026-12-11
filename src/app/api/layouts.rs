@@ -16,6 +16,22 @@ const MAX_LAYOUT_PANES: usize = 24;
 const MAX_LAYOUT_DEPTH: usize = 16;
 
 impl App {
+    /// Adds the saved workspaces left out of the shared layout; reports the ones added.
+    pub(super) fn handle_layout_import(&mut self, id: String) -> String {
+        match self.import_saved_workspaces() {
+            Ok(added) => encode_success(
+                id,
+                ResponseResult::WorkspaceList {
+                    workspaces: added
+                        .into_iter()
+                        .map(|ws_idx| self.workspace_info(ws_idx))
+                        .collect(),
+                },
+            ),
+            Err((code, message)) => encode_error(id, &code, message),
+        }
+    }
+
     pub(super) fn handle_layout_export(
         &mut self,
         id: String,

@@ -129,6 +129,9 @@ impl App {
         focus: bool,
         extra_env: Vec<(String, String)>,
     ) -> std::io::Result<usize> {
+        if self.layout_is_shared() {
+            return self.create_shared_workspace(initial_cwd, focus, extra_env, None);
+        }
         let (rows, cols) = self.state.new_pane_size(crate::ui::NewPanePlacement::Alone);
         let (ws, terminal, runtime) = Workspace::new_with_extra_env(
             initial_cwd,

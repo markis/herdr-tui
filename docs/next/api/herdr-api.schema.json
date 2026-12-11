@@ -806,7 +806,7 @@
               ]
             },
             "mirrored": {
-              "description": "The pane belongs to a workspace mirrored read-only from herdr-app's layout.",
+              "description": "The pane belongs to a workspace in herdr-app's shared layout document.",
               "type": "boolean"
             },
             "pane_id": {
@@ -1093,7 +1093,7 @@
               "type": "string"
             },
             "mirrored": {
-              "description": "Mirrored read-only from herdr-app's layout: its structure cannot be changed here.",
+              "description": "Lives in herdr-app's shared layout document (`[core] share_layout`).",
               "type": "boolean"
             },
             "number": {
@@ -6320,6 +6320,22 @@
             "params"
           ],
           "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "layout.import",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/EmptyParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
         }
       ],
       "properties": {
@@ -7922,7 +7938,7 @@
               ]
             },
             "mirrored": {
-              "description": "The pane belongs to a workspace mirrored read-only from herdr-app's layout.",
+              "description": "The pane belongs to a workspace in herdr-app's shared layout document.",
               "type": "boolean"
             },
             "pane_id": {
@@ -10644,7 +10660,7 @@
               "type": "string"
             },
             "mirrored": {
-              "description": "Mirrored read-only from herdr-app's layout: its structure cannot be changed here.",
+              "description": "Lives in herdr-app's shared layout document (`[core] share_layout`).",
               "type": "boolean"
             },
             "number": {

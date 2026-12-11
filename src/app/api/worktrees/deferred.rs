@@ -481,7 +481,9 @@ impl App {
             !created_workspace,
         );
         if let Some(label) = api.label {
-            if let Some(ws) = self.state.workspaces.get_mut(ws_idx) {
+            if self.layout_is_shared() {
+                self.set_workspace_label(ws_idx, label);
+            } else if let Some(ws) = self.state.workspaces.get_mut(ws_idx) {
                 ws.set_custom_name(label);
             }
         }

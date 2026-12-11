@@ -800,6 +800,10 @@ impl CoreIoHandle {
         &self.life.key
     }
 
+    pub(crate) fn address(&self) -> &str {
+        &self.life.address
+    }
+
     /// Whether this pane only views a terminal another client owns.
     pub(crate) fn detach_only(&self) -> bool {
         self.life.detach_only
@@ -1265,6 +1269,11 @@ impl SessionTerminal {
         }
     }
 
+    pub(crate) fn with_key(mut self, key: &str) -> Self {
+        self.key = key.to_owned();
+        self
+    }
+
     pub(crate) fn with_saved_pid(mut self, saved_pid: Option<u32>) -> Self {
         self.saved_pid = saved_pid;
         self
@@ -1451,6 +1460,8 @@ pub(crate) fn doc_set(name: &str, value: &Value, version: u64) -> io::Result<u64
 pub(crate) struct SharedPlacement<'a> {
     pub space: &'a str,
     pub tab: &'a str,
+    /// The `herdr.terminal` key the pane saves to find this terminal again.
+    pub key: &'a str,
 }
 
 /// Starts a kept terminal for a shared pane without attaching to it; returns its address.
@@ -1470,7 +1481,7 @@ pub(crate) fn run_shared_terminal(
         "keep": true,
         "labels": {
             SESSION_LABEL: session_label(),
-            TERMINAL_LABEL: new_terminal_key(),
+            TERMINAL_LABEL: placement.key,
             "herdr.space": placement.space,
             "herdr.tab": placement.tab,
             "herdr.seen": "0",
@@ -1485,6 +1496,28 @@ pub(crate) fn run_shared_terminal(
         .and_then(Value::as_str)
         .map(str::to_owned)
         .ok_or_else(|| io::Error::other("core terminal.run returned no address"))
+}
+
+/// Gives a terminal herdr-app's placement labels and this session's labels, keeping its key.
+pub(crate) fn label_shared_terminal(
+    address: &str,
+    key: &str,
+    placement: SharedPlacement<'_>,
+) -> io::Result<()> {
+    let connection = connection()?;
+    let mut labels = json!({
+        SESSION_LABEL: session_label(),
+        "herdr.space": placement.space,
+        "herdr.tab": placement.tab,
+    });
+    if !key.is_empty() {
+        labels[TERMINAL_LABEL] = Value::String(key.to_owned());
+    }
+    connection.client.call(
+        "terminal.label",
+        json!({"terminal": address, "labels": labels}),
+    )?;
+    Ok(())
 }
 
 /// Ends a terminal and removes its record, waiting for both calls.

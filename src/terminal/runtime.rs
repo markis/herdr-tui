@@ -641,6 +641,10 @@ impl TerminalRuntime {
         self.0.core_program_pid()
     }
 
+    pub(crate) fn core_shared_identity(&self) -> Option<(&str, &str)> {
+        self.0.core_shared_identity()
+    }
+
     pub fn follow_cwd(&self) -> Option<std::path::PathBuf> {
         self.0.follow_cwd()
     }

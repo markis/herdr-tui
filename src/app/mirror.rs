@@ -8,6 +8,10 @@ use crate::shared_layout::{doc, AttachRequest, MirrorHooks, SharedLayout};
 
 impl App {
     pub(crate) fn apply_shared_layout(&mut self, layout: SharedLayout, force: bool) {
+        if let Some(saved) = self.shared_layout.startup_saved.take() {
+            self.decide_shared_startup(saved, layout.raw, layout.version);
+            return;
+        }
         let version = layout.version;
         // A read from before this server's own write can arrive after it.
         if !force
@@ -81,12 +85,17 @@ impl App {
                 continue;
             }
             if outcome.created.contains(&ws.id) {
-                self.emit_workspace_open_events(ws_idx);
+                if !self.shared_layout.announced_by_caller.contains(&ws.id) {
+                    self.emit_workspace_open_events(ws_idx);
+                }
             } else {
                 for tab_idx in 0..ws.tabs.len() {
                     self.emit_layout_updated_event(ws_idx, tab_idx);
                 }
             }
+        }
+        if self.layout_is_shared() {
+            self.schedule_session_save();
         }
         self.render_dirty.request_generic();
         self.render_notify.notify_one();
@@ -138,6 +147,18 @@ impl App {
                 ws_idx,
                 pane: pane_id,
             });
+        let private = self.take_shared_pane_private(&address);
+        let mut session_terminal = crate::core_backend::SessionTerminal::mirrored(&address);
+        if let Some(private) = &private {
+            if let Some(key) = &private.key {
+                session_terminal = session_terminal.with_key(key);
+            }
+            // A pid other than the saved one means core gave the pane a new shell: resume.
+            session_terminal = session_terminal.with_saved_pid(private.core_pid);
+            if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
+                crate::persist::restore_pane_private_fields(terminal, private);
+            }
+        }
         let adopted = crate::terminal::TerminalRuntime::adopt_core_terminal(
             pane_id,
             rows,
@@ -148,7 +169,7 @@ impl App {
             self.pane_host_terminal_appearance(),
             crate::pane::PaneShellConfig::new(&self.state.default_shell, self.state.shell_mode),
             &crate::pane::PaneLaunchEnv::default(),
-            &crate::core_backend::SessionTerminal::mirrored(&address),
+            &session_terminal,
             self.event_tx.clone(),
             self.render_notify.clone(),
             self.render_dirty.clone(),
@@ -163,6 +184,9 @@ impl App {
             }
             Err(err) => {
                 warn!(address, %err, "cannot attach to a herdr-app terminal");
+                if let Some(private) = private {
+                    self.shared_layout.private.insert(address.clone(), private);
+                }
                 Some(format!(
                     "Cannot show herdr-core terminal {address}: {err}\n\nIt stays in herdr-app's layout."
                 ))

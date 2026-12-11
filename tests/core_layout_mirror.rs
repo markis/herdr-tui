@@ -759,3 +759,345 @@ fn a_tui_made_shared_pane_has_its_herdr_identity_in_the_environment() {
     assert!(stdout.contains(&pane_id), "{stdout}");
     base.api("server.stop", json!({}));
 }
+
+// Stage 3: the document holds every workspace.
+
+impl Base {
+    fn data_dir(&self) -> PathBuf {
+        self.config_home.join(if cfg!(debug_assertions) {
+            "herdr-dev"
+        } else {
+            "herdr"
+        })
+    }
+
+    fn write_session(&self, session: &Value) {
+        fs::write(
+            self.data_dir().join("session.json"),
+            serde_json::to_vec_pretty(session).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn session(&self) -> Option<Value> {
+        let text = fs::read_to_string(self.data_dir().join("session.json")).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
+    /// Runs the herdr CLI against this test's server; returns exit code and stdout.
+    fn cli(&self, args: &[&str]) -> (i32, String) {
+        let output = Command::new(env!("CARGO_BIN_EXE_herdr"))
+            .args(args)
+            .env("XDG_CONFIG_HOME", &self.config_home)
+            .env("XDG_RUNTIME_DIR", &self.runtime_dir)
+            .env("HERDR_SOCKET_PATH", &self.socket)
+            .env_remove("HERDR_CLIENT_SOCKET_PATH")
+            .env_remove("HERDR_ENV")
+            .env_remove("HERDR_PANE_ID")
+            .output()
+            .unwrap();
+        (
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+        )
+    }
+
+    fn server_log(&self) -> String {
+        fs::read_dir(self.data_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".log"))
+            .filter_map(|entry| fs::read_to_string(entry.path()).ok())
+            .collect()
+    }
+
+    fn workspaces(&self) -> Vec<Value> {
+        self.api("workspace.list", json!({}))["workspaces"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn shell_pids(&self) -> Vec<(String, u64)> {
+        let mut pids: Vec<(String, u64)> = self.api("pane.list", json!({}))["panes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|pane| {
+                let pane_id = pane["pane_id"].as_str()?.to_owned();
+                let info = self.api("pane.process_info", json!({"pane_id": pane_id}));
+                let pid = find_key(&info, "shell_pid").and_then(Value::as_u64)?;
+                Some((pane_id, pid))
+            })
+            .collect();
+        pids.sort();
+        pids
+    }
+}
+
+fn find_key<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    match value {
+        Value::Object(map) => map
+            .get(key)
+            .or_else(|| map.values().find_map(|value| find_key(value, key))),
+        Value::Array(items) => items.iter().find_map(|value| find_key(value, key)),
+        _ => None,
+    }
+}
+
+/// One saved workspace: a tab split side by side and a tab with one pane.
+fn saved_session(root: &Path, id: &str, label: &str) -> Value {
+    let cwd = root.display().to_string();
+    let pane = json!({"cwd": cwd});
+    json!({"version": 3, "active": 0, "selected": 0, "workspaces": [{
+        "id": id, "custom_name": label, "identity_cwd": cwd,
+        "public_pane_numbers": {"1": 1, "2": 2, "3": 3}, "next_public_pane_number": 4,
+        "public_tab_numbers": [1, 2], "next_public_tab_number": 3,
+        "tabs": [
+            {"custom_name": null, "layout": {"Split": {"direction": "Horizontal", "ratio": 0.5,
+                "first": {"Pane": 1}, "second": {"Pane": 2}}},
+             "panes": {"1": pane, "2": pane}, "zoomed": false, "focused": 2, "root_pane": 1},
+            {"custom_name": "logs", "layout": {"Pane": 3}, "panes": {"3": pane},
+             "zoomed": false, "focused": 3, "root_pane": 3}
+        ],
+        "active_tab": 0
+    }]})
+}
+
+/// Reads the document the way herdr-app does and returns each space's terminal addresses.
+fn herdr_app_reader(doc: &Value) -> Vec<(String, Vec<String>)> {
+    let spaces = doc["spaces"].as_array().expect("spaces is a list");
+    spaces
+        .iter()
+        .map(|space| {
+            for key in ["id", "name", "folder"] {
+                assert!(space[key].is_string(), "space {key}: {space}");
+            }
+            let mut addresses = Vec::new();
+            for tab in space["tabs"].as_array().expect("tabs is a list") {
+                assert_eq!(tab["root"]["id"], tab["id"], "a tab root has the tab's id");
+                assert_eq!(tab["root"]["type"], "row");
+                let mut found = Vec::new();
+                blocks(&tab["root"], &mut found);
+                for block in found {
+                    assert!(block["content"].is_object(), "a block has content: {block}");
+                    if let Some(address) = block["content"]["terminal"].as_str() {
+                        addresses.push(address.to_owned());
+                    }
+                }
+            }
+            (space["id"].as_str().unwrap().to_owned(), addresses)
+        })
+        .collect()
+}
+
+#[test]
+fn an_empty_document_is_seeded_from_the_saved_session() {
+    if !core_backend_enabled() {
+        return;
+    }
+    let base = Base::new();
+    base.write_session(&saved_session(&base.root, "w5", "seeded"));
+    let _server = base.start_server();
+    let doc = wait_for(
+        || {
+            let (doc, version) = base.doc();
+            (version > 0).then_some(doc)
+        },
+        "the seeded document",
+    );
+    let spaces = herdr_app_reader(&doc);
+    assert_eq!(spaces.len(), 1, "{doc}");
+    let (space_id, addresses) = &spaces[0];
+    assert_eq!(addresses.len(), 3);
+    let space = &doc["spaces"][0];
+    assert_eq!(space["name"], "seeded");
+    assert_eq!(space["herdr_tui"]["source"], "w5");
+    assert_eq!(space["tabs"][1]["name"], "logs");
+    for address in addresses {
+        assert!(base.terminal_live(address), "{address} runs");
+        let labels = base.terminal_labels(address);
+        assert_eq!(labels["herdr.space"].as_str(), Some(space_id.as_str()));
+        assert!(labels["herdr.terminal"].is_string(), "{labels}");
+    }
+    let workspaces = base.workspaces();
+    assert_eq!(workspaces.len(), 1);
+    assert_eq!(workspaces[0]["workspace_id"], "w5", "the saved id is kept");
+    assert_eq!(workspaces[0]["label"], "seeded");
+    assert_eq!(workspaces[0]["mirrored"], true);
+    // session.json keeps a marked copy of the space and the private data by address.
+    let session = wait_for(
+        || {
+            base.session().filter(|session| {
+                session["shared_layout"]["panes"]
+                    .as_object()
+                    .is_some_and(|panes| panes.len() == 3)
+            })
+        },
+        "session.json with the shared layout's private data",
+    );
+    assert_eq!(session["workspaces"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        session["workspaces"][0]["shared_space"].as_str(),
+        Some(space_id.as_str())
+    );
+    for address in addresses {
+        assert!(
+            session["shared_layout"]["panes"][address]["key"].is_string(),
+            "{session}"
+        );
+    }
+    base.api("server.stop", json!({}));
+}
+
+#[test]
+fn workspace_create_from_the_cli_adds_a_shared_space() {
+    if !core_backend_enabled() {
+        return;
+    }
+    let base = Base::new();
+    let _server = base.start_server();
+    let cwd = base.root.display().to_string();
+    let (code, out) = base.cli(&["workspace", "create", "--cwd", &cwd, "--label", "made"]);
+    assert_eq!(code, 0, "{out}");
+    let (doc, version) = base.doc();
+    assert_eq!(version, 1);
+    let spaces = herdr_app_reader(&doc);
+    assert_eq!(spaces.len(), 1);
+    let (space_id, addresses) = &spaces[0];
+    assert_eq!(addresses.len(), 1);
+    let space = &doc["spaces"][0];
+    assert_eq!(space["name"], "made");
+    assert_eq!(space["folder"].as_str(), Some(cwd.as_str()));
+    assert_eq!(space["tabs"].as_array().unwrap().len(), 1);
+    assert!(base.terminal_live(&addresses[0]));
+    let labels = base.terminal_labels(&addresses[0]);
+    assert_eq!(labels["herdr.space"].as_str(), Some(space_id.as_str()));
+    assert_eq!(labels["herdr.tab"], space["tabs"][0]["id"]);
+    assert!(labels["herdr.session"].is_string(), "{labels}");
+    let workspaces = base.workspaces();
+    assert_eq!(workspaces.len(), 1);
+    assert_eq!(workspaces[0]["label"], "made");
+    base.api("server.stop", json!({}));
+}
+
+#[test]
+fn saved_workspaces_beside_a_full_document_wait_for_layout_import() {
+    if !core_backend_enabled() {
+        return;
+    }
+    let base = Base::new();
+    let one = base.run_terminal();
+    let two = base.run_terminal();
+    let version = base.write_layout(layout("theirs", "main", (&one, "one"), &two));
+    base.write_session(&saved_session(&base.root, "w5", "saved"));
+    let _server = base.start_server();
+    wait_for(
+        || base.mirrored_workspace("theirs"),
+        "herdr-app's space as a workspace",
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(base.doc_version(), version, "start-up writes nothing");
+    assert_eq!(base.workspaces().len(), 1, "nothing merged");
+    let log = wait_for(
+        || {
+            let log = base.server_log();
+            log.contains("herdr layout import").then_some(log)
+        },
+        "the notice about saved workspaces",
+    );
+    assert!(
+        log.contains("1 saved workspace is not in herdr-app's layout"),
+        "{log}"
+    );
+
+    let (code, out) = base.cli(&["layout", "import"]);
+    assert_eq!(code, 0, "{out}");
+    let added: Value = serde_json::from_str(&out).unwrap();
+    let added = find_key(&added, "workspaces").cloned().unwrap();
+    assert_eq!(added.as_array().unwrap().len(), 1, "{added}");
+    assert_eq!(added[0]["label"], "saved");
+    let (doc, after) = base.doc();
+    assert_eq!(after, version + 1);
+    let spaces = herdr_app_reader(&doc);
+    assert_eq!(spaces.len(), 2);
+    assert_eq!(spaces[0].1, vec![one.clone(), two.clone()]);
+    for address in &spaces[1].1 {
+        assert!(base.terminal_live(address));
+    }
+    assert_eq!(base.workspaces().len(), 2);
+
+    let (code, out) = base.cli(&["layout", "import"]);
+    assert_eq!(code, 0, "{out}");
+    let again: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(find_key(&again, "workspaces"), Some(&json!([])), "{again}");
+    assert_eq!(
+        base.doc_version(),
+        version + 1,
+        "a second import adds nothing"
+    );
+    base.api("server.stop", json!({}));
+}
+
+#[test]
+fn a_killed_server_takes_back_its_shared_panes_on_restart() {
+    if !core_backend_enabled() {
+        return;
+    }
+    let base = Base::new();
+    let mut server = base.start_server();
+    let cwd = base.root.display().to_string();
+    let created = base.api(
+        "workspace.create",
+        json!({"cwd": cwd, "label": "kept", "focus": true}),
+    );
+    assert!(created.get("workspace").is_some(), "{created}");
+    let root_pane = base.api("pane.list", json!({}))["panes"][0]["pane_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    base.api(
+        "pane.split",
+        json!({"target_pane_id": root_pane, "direction": "right"}),
+    );
+    let before = wait_for(
+        || {
+            let pids = base.shell_pids();
+            (pids.len() == 2).then_some(pids)
+        },
+        "two panes with shells",
+    );
+    let (doc_before, version) = base.doc();
+    wait_for(
+        || {
+            base.session().filter(|session| {
+                session["shared_layout"]["panes"]
+                    .as_object()
+                    .is_some_and(|panes| panes.len() == 2)
+            })
+        },
+        "the private data saved",
+    );
+    unsafe {
+        libc::kill(server.child.id() as libc::pid_t, libc::SIGKILL);
+    }
+    server.wait_for_exit();
+
+    let _server = base.start_server();
+    let after = wait_for(
+        || {
+            let pids = base.shell_pids();
+            (pids.len() == 2).then_some(pids)
+        },
+        "both panes back",
+    );
+    assert_eq!(after, before, "same panes, same programs");
+    let workspaces = base.workspaces();
+    assert_eq!(workspaces.len(), 1);
+    assert_eq!(workspaces[0]["label"], "kept");
+    let (doc_after, version_after) = base.doc();
+    assert_eq!(version_after, version, "restart writes nothing");
+    assert_eq!(doc_after, doc_before);
+    base.api("server.stop", json!({}));
+}

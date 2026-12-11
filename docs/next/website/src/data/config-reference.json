@@ -50,7 +50,7 @@
           "key": "core.share_layout",
           "type": "boolean",
           "default": "false",
-          "description": "Share herdr-app's layout (the core's herdr-app document): its spaces, tabs and panes appear as mirrored workspaces, and splitting, closing, renaming, moving and resizing them (and their tabs) writes the document, so herdr-app shows the change. Focus, zoom and the active tab stay per device and are never written. Closing a pane, tab or workspace ends its terminals, whoever started them; server stop ends them too. If the document uses a format herdr does not know, it stays read-only. Only used when core.enabled is on. Applies at server startup and requires a restart."
+          "description": "Keep every workspace in herdr-app's layout (the core's herdr-app document): herdr-app's spaces, tabs and panes are herdr's workspaces, tabs and panes, and creating, splitting, closing, renaming, moving and resizing them writes the document, so herdr-app shows the change. On the first start with an empty document, the saved workspaces are written into it; if the document already has spaces, saved workspaces are left aside and `herdr layout import` adds them. Focus, zoom, the active tab and agent session references stay per device in session.json, which also keeps a copy of the layout for when sharing is off. Closing a pane, tab or workspace ends its terminals, whoever started them; server stop ends them too. If the document uses a format herdr does not know, it stays read-only. Only used when core.enabled is on. Applies at server startup and requires a restart."
         }
       ]
     },
