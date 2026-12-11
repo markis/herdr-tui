@@ -154,14 +154,14 @@ Revised 2026-12-11: the owner chose two-way sharing. The full design, with herdr
 - **Other block types** (herdr-app mods, agent and context blocks, stacks, floats) show as read-only placeholder panes and are preserved.
 - **Labels.** Terminals the TUI starts for shared panes also carry herdr-app's `herdr.space` and `herdr.tab` labels, so herdr-app adopts them if the TUI dies between starting the terminal and writing the document. A path that detaches without killing clears those labels.
 - **Closing** (decided 2026-12-11, replacing the earlier "adopted panes detach" rule). Closing a pane, tab or workspace kills every terminal in it, whoever started it, as herdr-app does.
-- **Stopping** (decided 2026-12-11). With sharing on, `herdr server stop` and SIGTERM detach and leave programs running, because killing them would make herdr-app prune the panes and both clients would lose the layout. `herdr server stop --kill` keeps the old behaviour.
+- **Stopping** (decided 2026-12-11). `herdr server stop` and SIGTERM keep today's meaning with sharing on or off: they end the server and kill every pane's program. With sharing on, herdr-app then prunes those panes from the shared layout, which is the expected result of stopping. A new command, `herdr server detach`, ends only the herdr server: programs stay in core and in the shared layout, and the next `herdr` takes them back.
 - **Existing TUI workspaces** (decided 2026-12-11). Never merged silently. If the document is empty the TUI seeds it; if both exist, `herdr layout import` appends the TUI's workspaces as new spaces.
 - **Terminals in no space.** herdr-app does not show them. The TUI lists them in an "Unassigned" group; opening one places it in the current tab, which writes the document.
 - **Status can differ.** herdr-app and mobile show only what a program reports through OSC 7501; the TUI also detects state from the screen.
 - **Remote machines.** Each machine has its own `herdr-app` document on its own core, synced by the herdr server running there.
 - **Mobile.** Whether it reads or writes this document is unknown; its source was not available.
 
-Stages: (1) read-only mirror behind `core.share_layout`, in progress; (2) writes on mirrored workspaces; (3) TUI workspaces live in the document, with seeding, import and the new stop behaviour; (4) remote machines.
+Stages: (1) read-only mirror behind `core.share_layout`, in progress; (2) writes on mirrored workspaces; (3) TUI workspaces live in the document, with seeding, import and `herdr server detach`; (4) remote machines.
 
 ## 7. Requirements
 
