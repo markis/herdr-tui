@@ -232,7 +232,7 @@ Still open, hardest first:
      - Self-update disabled (section 8).
      - Test runner `scripts/test-core-backend.sh` with an isolated core per test server and cleanup afterwards.
      - Programs that exit immediately still produce a pane with their output and an exit.
-   - Suites: default backend 3,964 of 3,964. Core backend 3,962 of 3,978; the 16 failures are 12 live-handoff tests (to delete), two fake-agent tests not yet rerun on core since their fix, `restore_seeds_saved_pane_history_into_runtime` and `spawned_pty_reader_aggregates_terminal_bells` (both in section 9). Full core runs can show extra timeouts when the machine is busy.
+   - Suites: default backend 3,964 of 3,964. Core backend: the last full run was 3,962 of 3,978, before the fake-agent test fix; those two tests now pass on core too, which leaves 14 failures: 12 live-handoff tests (to delete), `restore_seeds_saved_pane_history_into_runtime` and `spawned_pty_reader_aggregates_terminal_bells` (both in section 9). Full core runs can show extra timeouts when the machine is busy.
    - Next: start terminals with `keep` and handle `lost` / `restarted`; a config switch and session mapping so the backend can be used daily; then delete the PTY and handoff layers.
 2. **Daemon parity.** Detection, agents, socket API and CLI, events, notifications, session restore with agent resume. Exit: herdr's API and detection test suites pass against the core backend.
 3. **Plugins, worktrees, popups, Kitty graphics, multi-client.**
