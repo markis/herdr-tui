@@ -155,6 +155,42 @@ impl TerminalRuntime {
     }
 
     // Wrapper mirrors pane runtime construction arguments.
+    #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn adopt_core_terminal(
+        pane_id: PaneId,
+        rows: u16,
+        cols: u16,
+        cwd: std::path::PathBuf,
+        scrollback_limit_bytes: usize,
+        host_terminal_theme: crate::terminal_theme::TerminalTheme,
+        host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
+        shell_config: crate::pane::PaneShellConfig<'_>,
+        launch_env: &crate::pane::PaneLaunchEnv,
+        terminal: &crate::core_backend::SessionTerminal,
+        events: mpsc::Sender<AppEvent>,
+        render_notify: Arc<Notify>,
+        render_dirty: Arc<RenderSignal>,
+    ) -> std::io::Result<Self> {
+        crate::pane::PaneRuntime::adopt_core_terminal(
+            pane_id,
+            rows,
+            cols,
+            cwd,
+            scrollback_limit_bytes,
+            host_terminal_theme,
+            host_terminal_appearance,
+            shell_config,
+            launch_env,
+            terminal,
+            events,
+            render_notify,
+            render_dirty,
+        )
+        .map(Self)
+    }
+
+    // Wrapper mirrors pane runtime construction arguments.
     #[allow(clippy::too_many_arguments)]
     pub fn spawn_shell_command(
         pane_id: PaneId,
@@ -595,6 +631,10 @@ impl TerminalRuntime {
 
     pub fn cwd_for_persistence(&self) -> Option<std::path::PathBuf> {
         self.0.cwd_for_persistence()
+    }
+
+    pub(crate) fn core_terminal_key(&self) -> Option<&str> {
+        self.0.core_terminal_key()
     }
 
     pub fn follow_cwd(&self) -> Option<std::path::PathBuf> {

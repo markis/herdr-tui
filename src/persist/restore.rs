@@ -37,6 +37,9 @@ struct PaneRestoreStartup<'a> {
 
 struct RestoreRuntimeContext<'a> {
     scrollback_limit_bytes: usize,
+    /// Live core terminals a previous server left running, by `herdr.terminal` key.
+    #[cfg(unix)]
+    adoptable: &'a std::cell::RefCell<HashMap<String, crate::core_backend::SessionTerminal>>,
     shell_config: crate::pane::PaneShellConfig<'a>,
     resume_agents_on_restore: bool,
     events: mpsc::Sender<AppEvent>,
@@ -281,9 +284,13 @@ fn restore_with_imports_and_failures(
     let mut terminal_runtimes = HashMap::new();
     let mut resumed_agent_sessions = HashSet::new();
     let mut failed_imports = 0;
+    #[cfg(unix)]
+    let adoptable = std::cell::RefCell::new(adoptable_core_terminals(snapshot));
     for (idx, ws_snap) in snapshot.workspaces.iter().enumerate() {
         let runtime_context = RestoreRuntimeContext {
             scrollback_limit_bytes,
+            #[cfg(unix)]
+            adoptable: &adoptable,
             shell_config,
             resume_agents_on_restore,
             events: events.clone(),
@@ -310,6 +317,33 @@ fn restore_with_imports_and_failures(
     }
     crate::workspace::reserve_workspace_ids(&workspaces);
     ((workspaces, terminals, terminal_runtimes), failed_imports)
+}
+
+/// Live core terminals of this herdr session that saved panes name, by key.
+#[cfg(unix)]
+fn adoptable_core_terminals(
+    snapshot: &SessionSnapshot,
+) -> HashMap<String, crate::core_backend::SessionTerminal> {
+    let saved_any = snapshot
+        .workspaces
+        .iter()
+        .flat_map(|workspace| &workspace.tabs)
+        .flat_map(|tab| tab.panes.values())
+        .any(|pane| pane.core_terminal.is_some());
+    if !saved_any || !crate::core_backend::enabled() {
+        return HashMap::new();
+    }
+    match crate::core_backend::session_terminals() {
+        Ok(terminals) => terminals
+            .into_iter()
+            .filter(|terminal| terminal.live && !terminal.key.is_empty())
+            .map(|terminal| (terminal.key.clone(), terminal))
+            .collect(),
+        Err(err) => {
+            warn!(%err, "cannot list herdr-core terminals; restoring panes with new programs");
+            HashMap::new()
+        }
+    }
 }
 
 fn restore_workspace(
@@ -520,7 +554,13 @@ fn restore_tab(
 
         let cwd = saved_cwd;
         let has_import = old_id.is_some_and(|old_id| imported_panes.contains_key(old_id));
-        if !has_import && !cwd.is_dir() {
+        #[cfg(unix)]
+        let saved_core_terminal = saved_pane
+            .and_then(|pane| pane.core_terminal.as_deref())
+            .and_then(|key| runtime_context.adoptable.borrow_mut().remove(key));
+        #[cfg(not(unix))]
+        let saved_core_terminal: Option<()> = None;
+        if !has_import && saved_core_terminal.is_none() && !cwd.is_dir() {
             let terminal = unavailable_restored_terminal(
                 saved_pane,
                 cwd,
@@ -581,6 +621,38 @@ fn restore_tab(
         let imported_runtime = old_pane_id.and_then(|old_id| imported_panes.remove(&old_id));
         let was_imported = imported_runtime.is_some();
         #[cfg(unix)]
+        let adopted_runtime = saved_core_terminal.and_then(|core_terminal| {
+            TerminalRuntime::adopt_core_terminal(
+                *id,
+                rows,
+                cols,
+                cwd.clone(),
+                runtime_context.scrollback_limit_bytes,
+                crate::terminal_theme::TerminalTheme::default(),
+                None,
+                runtime_context.shell_config,
+                &launch_env,
+                &core_terminal,
+                runtime_context.events.clone(),
+                runtime_context.render_notify.clone(),
+                runtime_context.render_dirty.clone(),
+            )
+            .inspect_err(|err| {
+                warn!(
+                    pane_id = id.raw(),
+                    address = core_terminal.address,
+                    %err,
+                    "cannot re-adopt core terminal; starting a new program"
+                )
+            })
+            .ok()
+        });
+        #[cfg(not(unix))]
+        let adopted_runtime: Option<TerminalRuntime> = None;
+        let was_adopted = adopted_runtime.is_some();
+        // The program kept running, so its pane state carries over and nothing is resumed.
+        let program_continued = was_imported || was_adopted;
+        #[cfg(unix)]
         let handoff_agent_state = imported_runtime
             .as_ref()
             .and_then(|imported| imported.state.agent_state.clone());
@@ -588,7 +660,7 @@ fn restore_tab(
         let handoff_program_status = imported_runtime
             .as_ref()
             .and_then(|imported| imported.state.program_status.clone());
-        let pending_native_agent_restore = if was_imported {
+        let pending_native_agent_restore = if program_continued {
             None
         } else {
             startup.restore_plan.clone()
@@ -637,7 +709,9 @@ fn restore_tab(
 
         let runtime_result = {
             #[cfg(unix)]
-            if let Some(imported) = imported_runtime {
+            if let Some(adopted) = adopted_runtime {
+                Ok(adopted)
+            } else if let Some(imported) = imported_runtime {
                 TerminalRuntime::from_handoff_fd(
                     crate::handoff_runtime::ImportedHandoffRuntime {
                         master_fd: imported.master_fd,
@@ -692,7 +766,7 @@ fn restore_tab(
             Ok(runtime) => {
                 let terminal_id = TerminalId::alloc();
                 let mut terminal = TerminalState::new(terminal_id.clone(), cwd.clone());
-                if was_imported {
+                if program_continued {
                     if let Some(argv) = saved_launch_argv {
                         terminal = terminal.with_launch_argv(argv).with_respawn_shell_on_exit();
                     }
@@ -707,11 +781,13 @@ fn restore_tab(
                     terminal.restore_reported_resume(resume);
                 }
                 match (saved_agent_name, saved_managed_agent) {
-                    (Some(agent_name), Some(agent)) if was_imported => {
+                    (Some(agent_name), Some(agent)) if program_continued => {
                         terminal.restore_managed_agent(agent_name, agent)
                     }
                     (Some(_), Some(_)) => {}
-                    (Some(agent_name), None) if was_imported => terminal.set_agent_name(agent_name),
+                    (Some(agent_name), None) if program_continued => {
+                        terminal.set_agent_name(agent_name)
+                    }
                     (Some(_), None) => {}
                     (None, _) => {}
                 }
@@ -1563,6 +1639,7 @@ mod tests {
                             }),
                             agent_resume: None,
                             launch_argv: None,
+                            core_terminal: None,
                         },
                     )]),
                     zoomed: false,
@@ -1645,6 +1722,7 @@ mod tests {
                                 agent_session: None,
                                 agent_resume: None,
                                 launch_argv: None,
+                                core_terminal: None,
                             },
                         ),
                         (
@@ -1657,6 +1735,7 @@ mod tests {
                                 agent_session: None,
                                 agent_resume: None,
                                 launch_argv: None,
+                                core_terminal: None,
                             },
                         ),
                     ]),
@@ -1711,6 +1790,7 @@ mod tests {
                     agent_session: None,
                     agent_resume: None,
                     launch_argv: None,
+                    core_terminal: None,
                 },
             )
         };
@@ -1727,6 +1807,7 @@ mod tests {
             }),
             agent_resume: None,
             launch_argv: None,
+            core_terminal: None,
         };
         let snapshot = SessionSnapshot {
             version: super::super::snapshot::SNAPSHOT_VERSION,
@@ -1879,6 +1960,7 @@ mod tests {
                             }),
                             agent_resume: None,
                             launch_argv: None,
+                            core_terminal: None,
                         },
                     )]),
                     zoomed: false,
@@ -2185,6 +2267,7 @@ mod tests {
                 agent_session: None,
                 agent_resume: None,
                 launch_argv: None,
+                core_terminal: None,
             },
         );
         let mut history = SessionHistorySnapshot {

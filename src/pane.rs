@@ -233,6 +233,8 @@ struct SpawnInitialState<'a> {
     detected_agent: Option<Agent>,
     history_ansi: Option<&'a str>,
     windows_powershell_prompt_cwd_reporting: bool,
+    #[cfg(unix)]
+    core_adopt: Option<&'a crate::core_backend::SessionTerminal>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2485,6 +2487,83 @@ impl PaneRuntime {
         render_notify: Arc<Notify>,
         render_dirty: Arc<RenderSignal>,
     ) -> std::io::Result<Self> {
+        Self::spawn_shell_with_state(
+            pane_id,
+            rows,
+            cols,
+            cwd,
+            scrollback_limit_bytes,
+            host_terminal_theme,
+            host_terminal_appearance,
+            shell_config,
+            launch_env,
+            SpawnInitialState {
+                history_ansi: initial_history_ansi,
+                ..SpawnInitialState::default()
+            },
+            events,
+            render_notify,
+            render_dirty,
+        )
+    }
+
+    /// Attaches the pane to a core terminal a previous server left running instead of
+    /// starting a shell.
+    // Runtime construction needs to thread PTY size, environment, theme, and render hooks together.
+    #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn adopt_core_terminal(
+        pane_id: PaneId,
+        rows: u16,
+        cols: u16,
+        cwd: std::path::PathBuf,
+        scrollback_limit_bytes: usize,
+        host_terminal_theme: crate::terminal_theme::TerminalTheme,
+        host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
+        shell_config: PaneShellConfig<'_>,
+        launch_env: &PaneLaunchEnv,
+        terminal: &crate::core_backend::SessionTerminal,
+        events: mpsc::Sender<AppEvent>,
+        render_notify: Arc<Notify>,
+        render_dirty: Arc<RenderSignal>,
+    ) -> std::io::Result<Self> {
+        Self::spawn_shell_with_state(
+            pane_id,
+            rows,
+            cols,
+            cwd,
+            scrollback_limit_bytes,
+            host_terminal_theme,
+            host_terminal_appearance,
+            shell_config,
+            launch_env,
+            SpawnInitialState {
+                core_adopt: Some(terminal),
+                ..SpawnInitialState::default()
+            },
+            events,
+            render_notify,
+            render_dirty,
+        )
+    }
+
+    // Runtime construction needs to thread PTY size, environment, theme, and render hooks together.
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_shell_with_state(
+        pane_id: PaneId,
+        rows: u16,
+        cols: u16,
+        cwd: std::path::PathBuf,
+        scrollback_limit_bytes: usize,
+        host_terminal_theme: crate::terminal_theme::TerminalTheme,
+        host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
+        shell_config: PaneShellConfig<'_>,
+        launch_env: &PaneLaunchEnv,
+        initial_state: SpawnInitialState<'_>,
+        events: mpsc::Sender<AppEvent>,
+        render_notify: Arc<Notify>,
+        render_dirty: Arc<RenderSignal>,
+    ) -> std::io::Result<Self> {
         let windows_powershell_prompt_cwd_reporting =
             uses_windows_powershell_pane_shell(shell_config);
         let mut cmd = pane_shell_command_builder(shell_config)?;
@@ -2504,9 +2583,8 @@ impl PaneRuntime {
             cmd,
             "failed to spawn shell",
             SpawnInitialState {
-                detected_agent: None,
-                history_ansi: initial_history_ansi,
                 windows_powershell_prompt_cwd_reporting,
+                ..initial_state
             },
             AgentDetection::Enabled,
         )
@@ -2967,13 +3045,24 @@ impl PaneRuntime {
             match core_request {
                 #[cfg(unix)]
                 Some(request) => {
-                    let core = crate::core_backend::spawn(
-                        pane_id.raw(),
-                        rows,
-                        cols,
-                        request,
-                        on_read,
-                    )
+                    let core = match initial_state.core_adopt {
+                        Some(terminal) => crate::core_backend::adopt(
+                            pane_id.raw(),
+                            rows,
+                            cols,
+                            terminal,
+                            core_child_pid.clone(),
+                            on_read,
+                        ),
+                        None => crate::core_backend::spawn(
+                            pane_id.raw(),
+                            rows,
+                            cols,
+                            request,
+                            core_child_pid.clone(),
+                            on_read,
+                        ),
+                    }
                     .inspect_err(
                         |err| error!(pane = pane_id.raw(), err = %err, "{spawn_error_message}"),
                     )?;
@@ -4013,6 +4102,15 @@ impl PaneRuntime {
 
         let pid = self.child_pid.load(Ordering::Relaxed);
         crate::platform::pane_process_cwd(pid)
+    }
+
+    /// The label a later server uses to re-adopt this pane's core terminal.
+    pub(crate) fn core_terminal_key(&self) -> Option<&str> {
+        match &self.io {
+            #[cfg(unix)]
+            PaneRuntimeIo::Core(core) => Some(core.key()),
+            _ => None,
+        }
     }
 
     pub fn cwd_for_persistence(&self) -> Option<std::path::PathBuf> {

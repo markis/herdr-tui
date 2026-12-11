@@ -99,6 +99,9 @@ pub fn run_server() -> io::Result<()> {
         server.run().await
     });
 
+    // Dropped pane runtimes stop their core terminals on threads; let them finish before exit.
+    #[cfg(unix)]
+    crate::core_backend::wait_for_shutdowns();
     rt.shutdown_timeout(Duration::from_millis(100));
     crate::logging::shutdown("server");
     result
@@ -211,6 +214,9 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
         server.run().await
     });
 
+    // Dropped pane runtimes stop their core terminals on threads; let them finish before exit.
+    #[cfg(unix)]
+    crate::core_backend::wait_for_shutdowns();
     rt.shutdown_timeout(Duration::from_millis(100));
     crate::logging::shutdown("server");
     result

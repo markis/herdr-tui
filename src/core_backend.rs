@@ -1,17 +1,21 @@
-//! Spike: run a pane's program in a herdr-core terminal instead of a local PTY.
+//! Run a pane's program in a herdr-core terminal instead of a local PTY.
 //!
-//! One `hc connect` child per pane carries the framed protocol. The pane's
-//! existing read callback consumes the attach stream exactly as it consumes
-//! PTY output.
+//! Every pane shares one multiplexed `CoreClient` over a single `hc connect`
+//! child. Each pane's attach stream feeds its read callback exactly as PTY
+//! output does; the connection's event subscription is a second source of
+//! pane exit and keeps pids current.
 
 use std::{
-    io::{BufRead, BufReader, Read, Write},
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    collections::{HashMap, HashSet},
+    ffi::OsString,
+    io::{self, BufRead, BufReader, Read},
+    path::PathBuf,
+    process::{Child, Command, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc as std_mpsc, Arc, Mutex,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        mpsc as std_mpsc, Arc, Condvar, Mutex, MutexGuard,
     },
-    time::Duration,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use bytes::Bytes;
@@ -20,6 +24,10 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, warn};
 
+use crate::core_client::{
+    error_kind, ClientOptions, CoreClient, CoreNotification, EventHandler, StreamEvent,
+    StreamHandle, StreamHandler, CONNECTION_LOST, FEATURE_AUTOMATIC_INPUT,
+};
 use crate::platform::ChildExitReason;
 use crate::pty::actor::PtyReadResult;
 
@@ -34,24 +42,45 @@ pub(crate) const ISOLATE_ENV_VAR: &str = "HERDR_CORE_STATE_FROM_RUNTIME_DIR";
 const DEFAULT_SESSION: &str = "herdr-spike";
 const ISOLATED_SESSION: &str = "t";
 
-const FRAME_HEADER: usize = 9;
-const MAX_PAYLOAD: usize = 16 << 20;
-const KIND_DATA: u8 = 0;
-const KIND_CREDIT: u8 = 1;
-const KIND_CLOSE: u8 = 2;
-const KIND_RESIZE: u8 = 3;
-const KIND_AUTOMATIC_INPUT: u8 = 6;
-
-const KILL_REQUEST_ID: u64 = 10;
-const REMOVE_REQUEST_ID: u64 = 11;
-/// Channel value for a pane whose program ended before a stream could open.
-const NO_STREAM: u32 = u32::MAX;
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+// Starting a core on first connect can be slow on a loaded machine.
+const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+// An exit event can overtake the stream's last output; the stream's own CLOSE gets this long to win.
+const EVENT_EXIT_GRACE: Duration = Duration::from_secs(1);
+const EARLY_EXIT_READ_LINES: u64 = 1000;
+const STDERR_KEEP_BYTES: usize = 4096;
+const STDERR_WAIT: Duration = Duration::from_secs(1);
+/// Which herdr session a terminal belongs to: that session's data directory.
+const SESSION_LABEL: &str = "herdr.session";
+/// The terminal's own key, saved with its pane so a later server can find it.
+const TERMINAL_LABEL: &str = "herdr.terminal";
+const ADOPT_HISTORY_LINES: u64 = 10_000;
 
 type ReadCallback = Box<dyn FnMut(&[u8]) -> PtyReadResult + Send + 'static>;
 
 pub(crate) fn enabled() -> bool {
     std::env::var_os(BACKEND_ENV_VAR).is_some_and(|value| value == "1")
+}
+
+fn session_label() -> String {
+    crate::session::data_dir().display().to_string()
+}
+
+/// Unique across servers and restarts: time, this process and a counter.
+fn new_terminal_key() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let micros = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_micros())
+        .unwrap_or(0);
+    let counter = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("hk_{micros:x}_{:x}_{counter:x}", std::process::id())
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// What `terminal.run` needs, captured before the command builder is consumed.
@@ -80,86 +109,384 @@ impl RunRequest {
     }
 }
 
+/// Which core a connection reaches, from this process's environment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Target {
+    bin: OsString,
+    session: String,
+    state_home: Option<PathBuf>,
+}
+
+impl Target {
+    fn from_env() -> Self {
+        let bin = std::env::var_os(BIN_ENV_VAR).unwrap_or_else(|| "hc".into());
+        let state_home = std::env::var_os(ISOLATE_ENV_VAR)
+            .is_some_and(|value| value == "1")
+            .then(|| std::env::var_os("XDG_RUNTIME_DIR"))
+            .flatten()
+            .map(|runtime_dir| PathBuf::from(runtime_dir).join("hc-state"));
+        let session = std::env::var(SESSION_ENV_VAR).unwrap_or_else(|_| {
+            // Core socket names include the session; deep test directories hit the OS path limit.
+            if state_home.is_some() {
+                ISOLATED_SESSION.to_owned()
+            } else {
+                DEFAULT_SESSION.to_owned()
+            }
+        });
+        Self {
+            bin,
+            session,
+            state_home,
+        }
+    }
+}
+
+static CONNECTION: Mutex<Option<Arc<Connection>>> = Mutex::new(None);
+
+/// The process-wide connection, rebuilt when it was lost or the target changed.
+fn connection() -> io::Result<Arc<Connection>> {
+    let target = Target::from_env();
+    let mut current = lock(&CONNECTION);
+    if let Some(connection) = current.as_ref() {
+        if !connection.client.is_closed() && connection.target == target {
+            return Ok(Arc::clone(connection));
+        }
+        if let Some(reason) = connection.client.closed_reason() {
+            debug!(%reason, "replacing closed herdr-core connection");
+        }
+    }
+    *current = None;
+    let connection = Connection::open(target)?;
+    *current = Some(Arc::clone(&connection));
+    Ok(connection)
+}
+
+struct Connection {
+    client: CoreClient,
+    target: Target,
+    child: Mutex<Child>,
+    panes: Mutex<HashMap<String, Arc<PaneLife>>>,
+}
+
+impl Connection {
+    fn open(target: Target) -> io::Result<Arc<Self>> {
+        let mut command = Command::new(&target.bin);
+        command.args(["connect", "--session", &target.session]);
+        if let Some(state_home) = &target.state_home {
+            command.env("XDG_STATE_HOME", state_home);
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|err| {
+                io::Error::new(
+                    err.kind(),
+                    format!(
+                        "cannot start herdr-core ({}): {err}",
+                        target.bin.to_string_lossy()
+                    ),
+                )
+            })?;
+        let stderr = child.stderr.take().map(StderrLog::start);
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::other("hc connect has no stdin or stdout"));
+        };
+        let options = ClientOptions {
+            call_timeout: CALL_TIMEOUT,
+        };
+        let client = match CoreClient::connect(Box::new(stdout), Box::new(stdin), options) {
+            Ok(client) => client,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                // hc explains a failed connection on stderr.
+                let reason = stderr.map(StderrLog::finish).unwrap_or_default();
+                let reason = if reason.trim().is_empty() {
+                    err.to_string()
+                } else {
+                    reason.trim().to_owned()
+                };
+                return Err(io::Error::new(
+                    err.kind(),
+                    format!("herdr-core did not answer: {reason}"),
+                ));
+            }
+        };
+        if !client.has_feature(FEATURE_AUTOMATIC_INPUT) {
+            warn!("herdr-core lacks automatic_input; terminal replies are sent as typed input");
+        }
+        let connection = Arc::new(Self {
+            client,
+            target,
+            child: Mutex::new(child),
+            panes: Mutex::new(HashMap::new()),
+        });
+        connection.subscribe();
+        debug!(
+            session = connection.target.session,
+            "connected to herdr-core"
+        );
+        Ok(connection)
+    }
+
+    fn subscribe(self: &Arc<Self>) {
+        let connection = Arc::downgrade(self);
+        let handler: EventHandler = Box::new(move |notification| {
+            let Some(connection) = connection.upgrade() else {
+                return;
+            };
+            match notification {
+                CoreNotification::Event(event) => connection.on_event(&event),
+                CoreNotification::Missed(snapshot) => connection.on_missed(&snapshot),
+                CoreNotification::Heartbeat(_) | CoreNotification::Closed(_) => {}
+            }
+        });
+        if let Err(err) = self.client.subscribe(json!({}), handler) {
+            warn!(%err, "herdr-core events unavailable; pane exits rely on attach streams");
+        }
+    }
+
+    fn pane(&self, address: &str) -> Option<Arc<PaneLife>> {
+        lock(&self.panes).get(address).cloned()
+    }
+
+    fn on_event(&self, event: &Value) {
+        let Some(pane) = event
+            .get("terminal")
+            .and_then(Value::as_str)
+            .and_then(|address| self.pane(address))
+        else {
+            return;
+        };
+        let data = event.get("data").unwrap_or(&Value::Null);
+        match event.get("type").and_then(Value::as_str) {
+            Some("restarted") => pane.set_pid(pid_of(data)),
+            Some("lost") => pane.set_pid(None),
+            Some("finished") => pane.finish_after_grace(exit_reason(data), true),
+            Some("removed") => pane.finish_after_grace(ChildExitReason::Interrupted, false),
+            _ => {}
+        }
+    }
+
+    /// A fresh snapshot after falling behind: apply what the skipped events would have.
+    fn on_missed(&self, snapshot: &Value) {
+        let terminals = snapshot
+            .get("terminals")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        // Absent terminals are left to their streams: one created after the snapshot is not gone.
+        for terminal in terminals {
+            let Some(pane) = terminal
+                .get("address")
+                .and_then(Value::as_str)
+                .and_then(|address| self.pane(address))
+            else {
+                continue;
+            };
+            if terminal.get("state").and_then(Value::as_str) == Some("finished") {
+                pane.finish_after_grace(exit_reason(terminal), true);
+            } else {
+                pane.set_pid(pid_of(terminal));
+            }
+        }
+    }
+
+    /// Adds a pane to event routing unless its exit was already reported.
+    fn register(&self, pane: &Arc<PaneLife>) {
+        let mut panes = lock(&self.panes);
+        if lock(&pane.exit).is_some() {
+            panes.insert(pane.address.clone(), Arc::clone(pane));
+        }
+    }
+
+    fn unregister(&self, pane: &Arc<PaneLife>) {
+        let mut panes = lock(&self.panes);
+        if panes
+            .get(&pane.address)
+            .is_some_and(|registered| Arc::ptr_eq(registered, pane))
+        {
+            panes.remove(&pane.address);
+        }
+    }
+
+    /// A terminal call whose failure only matters for logging.
+    fn call_terminal(&self, method: &str, address: &str) {
+        let params = json!({"terminal": address});
+        match self
+            .client
+            .call_with_timeout(method, params, SHUTDOWN_TIMEOUT)
+        {
+            Ok(_) => {}
+            Err(err) if error_kind(&err) == Some("not_found") => {}
+            Err(err) => debug!(method, address, %err, "herdr-core terminal call failed"),
+        }
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.client.shutdown();
+        let mut child = lock(&self.child);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+/// Drains `hc connect`'s stderr so it never stalls, keeping the start for error messages.
+struct StderrLog {
+    kept: Arc<Mutex<String>>,
+    done: std_mpsc::Receiver<()>,
+}
+
+impl StderrLog {
+    fn start(stderr: impl Read + Send + 'static) -> Self {
+        let kept = Arc::new(Mutex::new(String::new()));
+        let (done_tx, done) = std_mpsc::channel();
+        let writer = Arc::clone(&kept);
+        let spawned = crate::thread_spawn::spawn_named("herdr-core-stderr", move || {
+            for line in BufReader::new(stderr).lines() {
+                let Ok(line) = line else {
+                    break;
+                };
+                debug!(line, "hc connect stderr");
+                let mut kept = lock(&writer);
+                if kept.len() < STDERR_KEEP_BYTES {
+                    kept.push_str(&line);
+                    kept.push('\n');
+                }
+            }
+            let _ = done_tx.send(());
+        });
+        if let Err(err) = spawned {
+            debug!(%err, "cannot drain hc connect stderr");
+        }
+        Self { kept, done }
+    }
+
+    /// What hc wrote, once it closed stderr or a short wait passed.
+    fn finish(self) -> String {
+        let _ = self.done.recv_timeout(STDERR_WAIT);
+        let kept = lock(&self.kept).clone();
+        kept
+    }
+}
+
+fn pid_of(terminal: &Value) -> Option<u32> {
+    terminal
+        .get("pid")
+        .and_then(Value::as_u64)
+        .and_then(|pid| u32::try_from(pid).ok())
+}
+
+/// Maps a terminal record, `finished` data or CLOSE reason to how the pane ended.
+fn exit_reason(value: &Value) -> ChildExitReason {
+    match value.get("reason").and_then(Value::as_str) {
+        Some("exited") => ChildExitReason::Exited,
+        Some(_) => ChildExitReason::Interrupted,
+        None => ChildExitReason::WaitFailed,
+    }
+}
+
+/// One pane's terminal, shared by its I/O handle, its stream handler and event routing.
+struct PaneLife {
+    pane_id: u32,
+    address: String,
+    key: String,
+    connection: Arc<Connection>,
+    pid: Arc<AtomicU32>,
+    accepting: AtomicBool,
+    exit: Mutex<Option<oneshot::Sender<ChildExitReason>>>,
+}
+
+impl PaneLife {
+    fn set_pid(&self, pid: Option<u32>) {
+        self.pid.store(pid.unwrap_or(0), Ordering::Release);
+    }
+
+    /// Reports the exit once; later reports from other sources are ignored.
+    fn finish(self: &Arc<Self>, reason: ChildExitReason, remove: bool) {
+        let Some(exit) = lock(&self.exit).take() else {
+            return;
+        };
+        self.accepting.store(false, Ordering::Release);
+        self.connection.unregister(self);
+        debug!(
+            pane_id = self.pane_id,
+            address = self.address,
+            ?reason,
+            "core terminal ended"
+        );
+        let _ = exit.send(reason);
+        if remove {
+            let pane = Arc::clone(self);
+            let spawned = crate::thread_spawn::spawn_named("herdr-core-rm", move || {
+                pane.connection.call_terminal("terminal.rm", &pane.address);
+            });
+            if let Err(err) = spawned {
+                warn!(pane_id = self.pane_id, %err, "cannot remove finished core terminal");
+            }
+        }
+    }
+
+    fn finish_after_grace(self: &Arc<Self>, reason: ChildExitReason, remove: bool) {
+        let pane = Arc::clone(self);
+        let spawned = crate::thread_spawn::spawn_named("herdr-core-exit", move || {
+            std::thread::sleep(EVENT_EXIT_GRACE);
+            pane.finish(reason, remove);
+        });
+        if let Err(err) = spawned {
+            debug!(pane_id = self.pane_id, %err, "reporting core exit without grace");
+            self.finish(reason, remove);
+        }
+    }
+}
+
 pub(crate) struct CoreTerminal {
     pub handle: CoreIoHandle,
     pub pid: Option<u32>,
     pub exit: oneshot::Receiver<ChildExitReason>,
 }
 
-struct Shared {
-    writer: Mutex<ChildStdin>,
-    child: Mutex<Child>,
-    channel: u32,
-    address: String,
-    automatic_input: bool,
-    accepting: AtomicBool,
-    pid: Option<u32>,
-}
-
-impl Shared {
-    fn send(&self, channel: u32, kind: u8, payload: &[u8]) -> std::io::Result<()> {
-        let mut frame = Vec::with_capacity(FRAME_HEADER + payload.len());
-        frame.extend_from_slice(&channel.to_le_bytes());
-        frame.push(kind);
-        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        frame.extend_from_slice(payload);
-        let mut writer = self
-            .writer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        writer.write_all(&frame)?;
-        writer.flush()
-    }
-
-    fn request(&self, id: u64, method: &str) -> std::io::Result<()> {
-        let request = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": {"terminal": self.address},
-        });
-        let body = serde_json::to_vec(&request).map_err(std::io::Error::other)?;
-        self.send(0, KIND_DATA, &body)
-    }
-
-    fn end_connection(&self) {
-        let mut child = self
-            .child
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-
-    fn send_response(&self, bytes: &[u8]) -> std::io::Result<()> {
-        let kind = if self.automatic_input {
-            KIND_AUTOMATIC_INPUT
-        } else {
-            KIND_DATA
-        };
-        self.send(self.channel, kind, bytes)
-    }
-}
-
 #[derive(Clone)]
 pub(crate) struct CoreIoHandle {
-    shared: Arc<Shared>,
+    life: Arc<PaneLife>,
+    /// None when the program ended before a stream could open.
+    stream: Option<StreamHandle>,
 }
 
 impl CoreIoHandle {
-    /// The program's pid on this machine, as `terminal.run` reported it.
+    /// The `herdr.terminal` label that lets a later server re-adopt this terminal.
+    pub(crate) fn key(&self) -> &str {
+        &self.life.key
+    }
+
+    /// The program's pid on this machine, refreshed when core restarts the terminal.
     pub(crate) fn pid(&self) -> Option<u32> {
-        self.shared.pid
+        match self.life.pid.load(Ordering::Acquire) {
+            0 => None,
+            pid => Some(pid),
+        }
+    }
+
+    fn open_stream(&self) -> Option<&StreamHandle> {
+        self.stream
+            .as_ref()
+            .filter(|_| self.life.accepting.load(Ordering::Acquire))
     }
 
     pub(crate) fn try_write_user_input(
         &self,
         bytes: Bytes,
     ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
-        if !self.shared.accepting.load(Ordering::Acquire) {
+        let Some(stream) = self.open_stream() else {
             return Err(mpsc::error::TrySendError::Closed(bytes));
-        }
-        match self.shared.send(self.shared.channel, KIND_DATA, &bytes) {
+        };
+        match stream.send_data(&bytes) {
             Ok(()) => Ok(()),
             Err(_) => Err(mpsc::error::TrySendError::Closed(bytes)),
         }
@@ -170,394 +497,570 @@ impl CoreIoHandle {
         text: Bytes,
         enter: Bytes,
         delay: Duration,
-    ) -> std::io::Result<std_mpsc::Receiver<std::io::Result<()>>> {
-        if !self.shared.accepting.load(Ordering::Acquire) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "core terminal closed",
-            ));
-        }
+    ) -> io::Result<std_mpsc::Receiver<io::Result<()>>> {
+        let stream = self
+            .open_stream()
+            .cloned()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "core terminal closed"))?;
         let (reply_tx, reply_rx) = std_mpsc::channel();
-        let shared = Arc::clone(&self.shared);
         crate::thread_spawn::spawn_named("herdr-core-submit", move || {
-            let result = shared
-                .send(shared.channel, KIND_DATA, &text)
-                .and_then(|()| {
-                    std::thread::sleep(delay);
-                    shared.send(shared.channel, KIND_DATA, &enter)
-                });
+            let result = stream.send_data(&text).and_then(|()| {
+                std::thread::sleep(delay);
+                stream.send_data(&enter)
+            });
             let _ = reply_tx.send(result);
         })?;
         Ok(reply_rx)
     }
 
     pub(crate) fn write_terminal_response(&self, response: impl FnOnce() -> Option<Bytes>) {
-        if let Some(bytes) = response().filter(|bytes| !bytes.is_empty()) {
-            let _ = self.shared.send_response(&bytes);
+        let Some(bytes) = response().filter(|bytes| !bytes.is_empty()) else {
+            return;
+        };
+        if let Some(stream) = &self.stream {
+            let _ = stream.send_automatic_input(&bytes);
         }
     }
 
     pub(crate) fn resize(&self, rows: u16, cols: u16, terminal_responses: Vec<Bytes>) {
-        let mut payload = [0u8; 4];
-        payload[..2].copy_from_slice(&cols.to_le_bytes());
-        payload[2..].copy_from_slice(&rows.to_le_bytes());
-        let _ = self.shared.send(self.shared.channel, KIND_RESIZE, &payload);
-        for response in terminal_responses {
-            let _ = self.shared.send_response(&response);
-        }
-    }
-
-    /// Ends the program and removes its record; the reader thread finishes the exchange.
-    pub(crate) fn shutdown(&self) {
-        if !self.shared.accepting.swap(false, Ordering::AcqRel) {
-            // The program already ended; the reader removes the record itself.
+        let Some(stream) = &self.stream else {
             return;
-        }
-        if self
-            .shared
-            .request(KILL_REQUEST_ID, "terminal.kill")
-            .is_err()
-        {
-            self.shared.end_connection();
-            return;
-        }
-        // A core that never answers must not leave the connection open forever.
-        let shared = Arc::clone(&self.shared);
-        let _ = crate::thread_spawn::spawn_named("herdr-core-reap", move || {
-            std::thread::sleep(SHUTDOWN_GRACE);
-            shared.end_connection();
-        });
-    }
-}
-
-fn read_frame(reader: &mut impl Read) -> std::io::Result<Option<(u32, u8, Vec<u8>)>> {
-    let mut header = [0u8; FRAME_HEADER];
-    match reader.read_exact(&mut header) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(err) => return Err(err),
-    }
-    let channel = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
-    let kind = header[4];
-    let len = u32::from_le_bytes([header[5], header[6], header[7], header[8]]) as usize;
-    if len > MAX_PAYLOAD {
-        return Err(std::io::Error::other(format!(
-            "core frame of {len} bytes exceeds {MAX_PAYLOAD}"
-        )));
-    }
-    let mut payload = vec![0; len];
-    reader.read_exact(&mut payload)?;
-    Ok(Some((channel, kind, payload)))
-}
-
-fn rpc_result(message: Value, method: &str) -> std::io::Result<Value> {
-    if let Some(error) = message.get("error") {
-        return Err(std::io::Error::other(format!(
-            "core {method} failed: {error}"
-        )));
-    }
-    message
-        .get("result")
-        .cloned()
-        .ok_or_else(|| std::io::Error::other(format!("core {method} returned no result")))
-}
-
-/// Sends one request on channel 0 and reads frames until its reply arrives.
-fn call_framed(
-    stdin: &mut ChildStdin,
-    stdout: &mut BufReader<ChildStdout>,
-    id: u64,
-    method: &str,
-    params: Value,
-) -> std::io::Result<Value> {
-    let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-    let body = serde_json::to_vec(&request).map_err(std::io::Error::other)?;
-    let mut frame = Vec::with_capacity(FRAME_HEADER + body.len());
-    frame.extend_from_slice(&0u32.to_le_bytes());
-    frame.push(KIND_DATA);
-    frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    frame.extend_from_slice(&body);
-    stdin.write_all(&frame)?;
-    stdin.flush()?;
-    loop {
-        let Some((channel, kind, payload)) = read_frame(stdout)? else {
-            return Err(std::io::Error::other(format!(
-                "core closed the connection during {method}"
-            )));
         };
-        if channel != 0 || kind != KIND_DATA {
-            continue;
-        }
-        let message: Value = serde_json::from_slice(&payload).map_err(std::io::Error::other)?;
-        if message.get("id").and_then(Value::as_u64) == Some(id) {
-            return rpc_result(message, method);
+        let _ = stream.resize(cols, rows);
+        for response in terminal_responses {
+            let _ = stream.send_automatic_input(&response);
         }
     }
-}
 
-fn exit_reason_from_close(payload: &[u8]) -> ChildExitReason {
-    let reason = serde_json::from_slice::<Value>(payload)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("reason")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
+    /// Ends the program and removes its record; the stream reports the exit.
+    pub(crate) fn shutdown(&self) {
+        if !self.life.accepting.swap(false, Ordering::AcqRel) {
+            // The program already ended; its exit report removes the record.
+            return;
+        }
+        let life = Arc::clone(&self.life);
+        PENDING_KILLS.begin();
+        let spawned = crate::thread_spawn::spawn_named("herdr-core-kill", move || {
+            life.connection
+                .call_terminal("terminal.kill", &life.address);
+            life.connection.call_terminal("terminal.rm", &life.address);
+            PENDING_KILLS.end();
         });
-    match reason.as_deref() {
-        Some("exited") => ChildExitReason::Exited,
-        Some(_) => ChildExitReason::Interrupted,
-        None => ChildExitReason::WaitFailed,
+        if let Err(err) = spawned {
+            PENDING_KILLS.end();
+            warn!(pane_id = self.life.pane_id, %err, "cannot kill core terminal");
+        }
     }
 }
 
+fn stream_handler(life: Arc<PaneLife>, on_read: Arc<Mutex<ReadCallback>>) -> StreamHandler {
+    Box::new(move |stream, event| match event {
+        StreamEvent::Data(bytes) => {
+            let result = {
+                let mut on_read = lock(&on_read);
+                (*on_read)(bytes)
+            };
+            for response in result.terminal_responses {
+                if let Err(err) = stream.send_automatic_input(&response) {
+                    debug!(pane_id = life.pane_id, %err, "cannot answer terminal query");
+                    break;
+                }
+            }
+        }
+        StreamEvent::Closed(reason) => {
+            let lost = reason.get("reason").and_then(Value::as_str) == Some(CONNECTION_LOST);
+            life.finish(exit_reason(&reason), !lost);
+        }
+        StreamEvent::Resize { .. } | StreamEvent::SizeControl { .. } => {}
+    })
+}
+
+/// Kill calls still in flight, so a stopping server can wait for them before it exits.
+struct PendingKills {
+    count: Mutex<usize>,
+    idle: Condvar,
+}
+
+static PENDING_KILLS: PendingKills = PendingKills {
+    count: Mutex::new(0),
+    idle: Condvar::new(),
+};
+
+impl PendingKills {
+    fn begin(&self) {
+        *lock(&self.count) += 1;
+    }
+
+    fn end(&self) {
+        let mut count = lock(&self.count);
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.idle.notify_all();
+        }
+    }
+
+    fn wait(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut count = lock(&self.count);
+        while *count > 0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            count = self
+                .idle
+                .wait_timeout(count, left)
+                .map(|(guard, _)| guard)
+                .unwrap_or_else(|poisoned| poisoned.into_inner().0);
+        }
+        true
+    }
+}
+
+/// Waits for pane shutdowns that are still killing and removing their terminals.
+pub(crate) fn wait_for_shutdowns() {
+    if !PENDING_KILLS.wait(SHUTDOWN_TIMEOUT * 2) {
+        warn!("herdr-core terminals still being stopped at exit");
+    }
+}
+
+/// What a pane runtime attaches to: a terminal it just started, or one it re-adopts.
+struct AttachPlan {
+    pane_id: u32,
+    rows: u16,
+    cols: u16,
+    address: String,
+    key: String,
+    initial_pid: Option<u32>,
+    history: u64,
+    adopted: bool,
+}
+
+/// Runs the pane's program in a new core terminal and attaches to it.
+/// `pid` receives the program's pid now and whenever core restarts it.
 pub(crate) fn spawn(
     pane_id: u32,
     rows: u16,
     cols: u16,
     request: RunRequest,
-    mut on_read: ReadCallback,
-) -> std::io::Result<CoreTerminal> {
-    let bin = std::env::var_os(BIN_ENV_VAR).unwrap_or_else(|| "hc".into());
-    let isolated_state = std::env::var_os(ISOLATE_ENV_VAR)
-        .is_some_and(|value| value == "1")
-        .then(|| std::env::var_os("XDG_RUNTIME_DIR"))
-        .flatten()
-        .map(|runtime_dir| std::path::Path::new(&runtime_dir).join("hc-state"));
-    let session = std::env::var(SESSION_ENV_VAR).unwrap_or_else(|_| {
-        // Core socket names include the session; deep test directories hit the OS path limit.
-        if isolated_state.is_some() {
-            ISOLATED_SESSION.to_owned()
-        } else {
-            DEFAULT_SESSION.to_owned()
-        }
-    });
-    let mut command = Command::new(&bin);
-    command.args(["connect", "--session", &session]);
-    if let Some(state_home) = isolated_state {
-        command.env("XDG_STATE_HOME", state_home);
-    }
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|err| {
-            std::io::Error::new(
-                err.kind(),
-                format!("cannot start herdr-core ({}): {err}", bin.to_string_lossy()),
-            )
-        })?;
-    let stderr = child.stderr.take();
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| std::io::Error::other("hc connect has no stdin"))?;
-    let mut stdout = BufReader::new(
-        child
-            .stdout
-            .take()
-            .ok_or_else(|| std::io::Error::other("hc connect has no stdout"))?,
-    );
-
-    let hello = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "hello",
-        "params": {"generation": 1, "framed": true},
-    });
-    stdin.write_all(format!("{hello}\n").as_bytes())?;
-    stdin.flush()?;
-    let mut line = String::new();
-    stdout.read_line(&mut line)?;
-    if line.trim().is_empty() {
-        // hc explains a failed connection on stderr and closes stdout.
-        let mut reason = String::new();
-        if let Some(mut stderr) = stderr {
-            let _ = stderr.read_to_string(&mut reason);
-        }
-        let _ = child.wait();
-        return Err(std::io::Error::other(format!(
-            "herdr-core did not answer: {}",
-            reason.trim()
-        )));
-    }
-    let hello: Value = serde_json::from_str(&line).map_err(std::io::Error::other)?;
-    rpc_result(hello, "hello")?;
-    // Nothing reads stderr after the handshake; an open pipe could fill and stall hc.
-    drop(stderr);
-
+    pid: Arc<AtomicU32>,
+    on_read: ReadCallback,
+) -> io::Result<CoreTerminal> {
+    let connection = connection()?;
+    let (cols, rows) = (cols.max(1), rows.max(1));
+    let key = new_terminal_key();
     let mut run_params = json!({
         "argv": request.argv,
         "env": request.env,
-        "size": {"cols": cols.max(1), "rows": rows.max(1)},
+        "size": {"cols": cols, "rows": rows},
         "no_parent": true,
         "no_notify": true,
-        "labels": {"herdr.pane": pane_id.to_string()},
+        "labels": {SESSION_LABEL: session_label(), TERMINAL_LABEL: key},
     });
     if let Some(cwd) = request.cwd {
         run_params["cwd"] = Value::String(cwd);
     }
-    let terminal = call_framed(&mut stdin, &mut stdout, 2, "terminal.run", run_params)?;
+    let terminal = connection.client.call("terminal.run", run_params)?;
     let address = terminal
         .get("address")
         .and_then(Value::as_str)
-        .ok_or_else(|| std::io::Error::other("core terminal.run returned no address"))?
+        .ok_or_else(|| io::Error::other("core terminal.run returned no address"))?
         .to_owned();
-    let pid = terminal
-        .get("pid")
-        .and_then(Value::as_u64)
-        .and_then(|pid| u32::try_from(pid).ok());
+    let plan = AttachPlan {
+        pane_id,
+        rows,
+        cols,
+        address,
+        key,
+        initial_pid: pid_of(&terminal),
+        history: 0,
+        adopted: false,
+    };
+    attach(&connection, plan, pid, on_read)
+}
 
-    let attach = call_framed(
-        &mut stdin,
-        &mut stdout,
-        3,
-        "terminal.attach",
-        json!({"terminal": address, "cols": cols.max(1), "rows": rows.max(1)}),
+/// Attaches to a live terminal a previous server left running, showing its screen and history.
+pub(crate) fn adopt(
+    pane_id: u32,
+    rows: u16,
+    cols: u16,
+    terminal: &SessionTerminal,
+    pid: Arc<AtomicU32>,
+    on_read: ReadCallback,
+) -> io::Result<CoreTerminal> {
+    let connection = connection()?;
+    let plan = AttachPlan {
+        pane_id,
+        rows: rows.max(1),
+        cols: cols.max(1),
+        address: terminal.address.clone(),
+        key: terminal.key.clone(),
+        initial_pid: terminal.pid,
+        history: ADOPT_HISTORY_LINES,
+        adopted: true,
+    };
+    attach(&connection, plan, pid, on_read)
+}
+
+fn attach(
+    connection: &Arc<Connection>,
+    plan: AttachPlan,
+    pid: Arc<AtomicU32>,
+    on_read: ReadCallback,
+) -> io::Result<CoreTerminal> {
+    let AttachPlan {
+        pane_id,
+        rows,
+        cols,
+        address,
+        key,
+        initial_pid,
+        history,
+        adopted,
+    } = plan;
+    let (exit_tx, exit_rx) = oneshot::channel();
+    let life = Arc::new(PaneLife {
+        pane_id,
+        address: address.clone(),
+        key,
+        connection: Arc::clone(connection),
+        pid,
+        accepting: AtomicBool::new(true),
+        exit: Mutex::new(Some(exit_tx)),
+    });
+    life.set_pid(initial_pid);
+    let on_read = Arc::new(Mutex::new(on_read));
+
+    let mut attach_params = json!({"terminal": address, "cols": cols, "rows": rows});
+    if history > 0 {
+        attach_params["history"] = json!(history);
+    }
+    let attach = connection.client.attach(
+        attach_params,
+        stream_handler(Arc::clone(&life), Arc::clone(&on_read)),
     );
-    let attach = match attach {
-        Ok(attach) => attach,
+    let stream = match attach {
+        Ok((reply, stream)) => {
+            if adopted {
+                if let Some(pid) = reply.get("terminal").and_then(pid_of) {
+                    life.set_pid(Some(pid));
+                }
+            }
+            connection.register(&life);
+            Some(stream)
+        }
+        // A re-adopted terminal that cannot be attached is left for the caller to replace.
+        Err(attach_err) if adopted => return Err(attach_err),
         Err(attach_err) => {
             // A program that exits at once leaves no stream; show what it printed.
-            let read = call_framed(
-                &mut stdin,
-                &mut stdout,
-                4,
-                "terminal.read",
-                json!({"terminal": address, "lines": 1000}),
-            )
-            .map_err(|_| attach_err)?;
+            let read = connection
+                .client
+                .call(
+                    "terminal.read",
+                    json!({"terminal": address, "lines": EARLY_EXIT_READ_LINES}),
+                )
+                .map_err(|_| attach_err)?;
             if let Some(text) = read.get("text").and_then(Value::as_str) {
                 if !text.is_empty() {
-                    let _ = on_read(format!("{}\r\n", text.replace('\n', "\r\n")).as_bytes());
+                    let mut on_read = lock(&on_read);
+                    let _ = (*on_read)(format!("{}\r\n", text.replace('\n', "\r\n")).as_bytes());
                 }
             }
-            let _ = call_framed(
-                &mut stdin,
-                &mut stdout,
-                REMOVE_REQUEST_ID,
-                "terminal.rm",
-                json!({"terminal": address}),
-            );
-            let shared = Arc::new(Shared {
-                writer: Mutex::new(stdin),
-                child: Mutex::new(child),
-                channel: NO_STREAM,
-                address,
-                automatic_input: false,
-                accepting: AtomicBool::new(false),
-                pid,
-            });
-            shared.end_connection();
-            let (exit_tx, exit_rx) = oneshot::channel();
-            let _ = exit_tx.send(ChildExitReason::Exited);
-            return Ok(CoreTerminal {
-                handle: CoreIoHandle { shared },
-                pid,
-                exit: exit_rx,
-            });
+            connection.call_terminal("terminal.rm", &address);
+            life.finish(ChildExitReason::Exited, false);
+            None
         }
     };
-    let channel = attach
-        .get("channel")
-        .and_then(Value::as_u64)
-        .and_then(|channel| u32::try_from(channel).ok())
-        .ok_or_else(|| std::io::Error::other("core terminal.attach returned no channel"))?;
-    let automatic_input = attach
-        .get("automatic_input")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
 
-    let shared = Arc::new(Shared {
-        writer: Mutex::new(stdin),
-        child: Mutex::new(child),
-        channel,
-        address: address.clone(),
-        automatic_input,
-        accepting: AtomicBool::new(true),
-        pid,
-    });
-    let (exit_tx, exit_rx) = oneshot::channel();
-
-    {
-        let shared = Arc::clone(&shared);
-        crate::thread_spawn::spawn_named("herdr-core-reader", move || {
-            let mut exit_tx = Some(exit_tx);
-            let mut exit_reason = ChildExitReason::WaitFailed;
-            loop {
-                let (frame_channel, kind, payload) = match read_frame(&mut stdout) {
-                    Ok(Some(frame)) => frame,
-                    Ok(None) => break,
-                    Err(err) => {
-                        warn!(pane_id, err = %err, "core stream read failed");
-                        break;
-                    }
-                };
-                if frame_channel == 0 && kind == KIND_DATA {
-                    let reply_id = serde_json::from_slice::<Value>(&payload)
-                        .ok()
-                        .and_then(|message| message.get("id").and_then(Value::as_u64));
-                    match reply_id {
-                        Some(KILL_REQUEST_ID) => {
-                            if shared.request(REMOVE_REQUEST_ID, "terminal.rm").is_err() {
-                                break;
-                            }
-                        }
-                        Some(REMOVE_REQUEST_ID) => break,
-                        _ => {}
-                    }
-                    continue;
-                }
-                if frame_channel != channel {
-                    continue;
-                }
-                match kind {
-                    KIND_DATA => {
-                        let result = on_read(&payload);
-                        for response in result.terminal_responses {
-                            if shared.send_response(&response).is_err() {
-                                break;
-                            }
-                        }
-                        let consumed = (payload.len() as u32).to_le_bytes();
-                        if shared.send(channel, KIND_CREDIT, &consumed).is_err() {
-                            break;
-                        }
-                    }
-                    KIND_CLOSE => {
-                        exit_reason = exit_reason_from_close(&payload);
-                        shared.accepting.store(false, Ordering::Release);
-                        if let Some(exit_tx) = exit_tx.take() {
-                            let _ = exit_tx.send(exit_reason);
-                        }
-                        // Keep reading until core confirms the record is gone.
-                        if shared.request(REMOVE_REQUEST_ID, "terminal.rm").is_err() {
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            shared.accepting.store(false, Ordering::Release);
-            debug!(pane_id, ?exit_reason, "core stream reader exiting");
-            if let Some(exit_tx) = exit_tx.take() {
-                let _ = exit_tx.send(exit_reason);
-            }
-            shared.end_connection();
-        })?;
-    }
-
+    let pid = match life.pid.load(Ordering::Acquire) {
+        0 => None,
+        pid => Some(pid),
+    };
     debug!(
         pane_id,
         address,
+        key = life.key,
         ?pid,
-        session,
+        adopted,
+        session = connection.target.session,
+        attached = stream.is_some(),
         "pane running on herdr-core"
     );
     Ok(CoreTerminal {
-        handle: CoreIoHandle { shared },
+        handle: CoreIoHandle { life, stream },
         pid,
         exit: exit_rx,
     })
+}
+
+/// A core terminal labelled for this herdr session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SessionTerminal {
+    pub address: String,
+    pub key: String,
+    pub pid: Option<u32>,
+    pub live: bool,
+}
+
+/// Every terminal, live or finished, that carries this herdr session's label.
+pub(crate) fn session_terminals() -> io::Result<Vec<SessionTerminal>> {
+    let connection = connection()?;
+    let session = session_label();
+    let listed = connection.client.call(
+        "terminal.list",
+        json!({"all": true, "labels": {SESSION_LABEL: session}}),
+    )?;
+    let terminals = listed
+        .get("terminals")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    Ok(terminals
+        .iter()
+        .filter(|terminal| label(terminal, SESSION_LABEL) == Some(session.as_str()))
+        .filter_map(|terminal| {
+            Some(SessionTerminal {
+                address: terminal.get("address")?.as_str()?.to_owned(),
+                key: label(terminal, TERMINAL_LABEL)
+                    .unwrap_or_default()
+                    .to_owned(),
+                pid: pid_of(terminal),
+                live: terminal.get("state").and_then(Value::as_str) != Some("finished"),
+            })
+        })
+        .collect())
+}
+
+fn label<'a>(terminal: &'a Value, key: &str) -> Option<&'a str> {
+    terminal.get("labels")?.get(key)?.as_str()
+}
+
+/// What `remove_finished_records` did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct FinishedCleanup {
+    pub removed: usize,
+    /// Live terminals of this session that no pane claimed; they keep running.
+    pub unclaimed_live: usize,
+}
+
+/// Removes this session's finished records and counts its live terminals that no pane claimed.
+pub(crate) fn remove_finished_records(claimed: &HashSet<String>) -> io::Result<FinishedCleanup> {
+    let terminals = session_terminals()?;
+    let connection = connection()?;
+    let mut cleanup = FinishedCleanup::default();
+    for terminal in terminals {
+        if terminal.live {
+            if !claimed.contains(&terminal.key) {
+                cleanup.unclaimed_live += 1;
+            }
+            continue;
+        }
+        connection.call_terminal("terminal.rm", &terminal.address);
+        debug!(
+            address = terminal.address,
+            key = terminal.key,
+            "removed finished herdr-core terminal record"
+        );
+        cleanup.removed += 1;
+    }
+    Ok(cleanup)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    const WAIT: Duration = Duration::from_secs(15);
+    // The connection is process-wide and one test deliberately breaks it.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    struct Pane {
+        terminal: CoreTerminal,
+        output: std_mpsc::Receiver<Vec<u8>>,
+        pid: Arc<AtomicU32>,
+    }
+
+    impl Pane {
+        fn life(&self) -> &Arc<PaneLife> {
+            &self.terminal.handle.life
+        }
+
+        fn wait_for_output(&self, needle: &str) {
+            let deadline = Instant::now() + WAIT;
+            let mut seen = Vec::new();
+            while !String::from_utf8_lossy(&seen).contains(needle) {
+                let left = deadline.saturating_duration_since(Instant::now());
+                match self.output.recv_timeout(left) {
+                    Ok(bytes) => seen.extend(bytes),
+                    Err(_) => panic!(
+                        "no {needle:?} in core output: {:?}",
+                        String::from_utf8_lossy(&seen)
+                    ),
+                }
+            }
+        }
+
+        fn wait_for_exit(&mut self) -> ChildExitReason {
+            let deadline = Instant::now() + WAIT;
+            loop {
+                match self.terminal.exit.try_recv() {
+                    Ok(reason) => return reason,
+                    Err(oneshot::error::TryRecvError::Empty) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(err) => panic!("no exit reported: {err:?}"),
+                }
+            }
+        }
+
+        fn exit_reported_within(&mut self, wait: Duration) -> bool {
+            std::thread::sleep(wait);
+            !matches!(
+                self.terminal.exit.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            )
+        }
+    }
+
+    fn run(script: &str) -> Pane {
+        let (tx, output) = std_mpsc::channel();
+        let on_read: ReadCallback = Box::new(move |bytes| {
+            let _ = tx.send(bytes.to_vec());
+            PtyReadResult {
+                terminal_responses: Vec::new(),
+            }
+        });
+        let mut cmd = CommandBuilder::new("sh");
+        cmd.args(["-c", script]);
+        let pid = Arc::new(AtomicU32::new(0));
+        let terminal = spawn(
+            7,
+            24,
+            80,
+            RunRequest::from_command(&cmd),
+            Arc::clone(&pid),
+            on_read,
+        )
+        .expect("core terminal");
+        Pane {
+            terminal,
+            output,
+            pid,
+        }
+    }
+
+    fn exists(connection: &Connection, address: &str) -> bool {
+        match connection
+            .client
+            .call("terminal.get", json!({"terminal": address}))
+        {
+            Ok(_) => true,
+            Err(err) if error_kind(&err) == Some("not_found") => false,
+            Err(err) => panic!("terminal.get {address}: {err}"),
+        }
+    }
+
+    fn wait_until_removed(connection: &Connection, address: &str) {
+        let deadline = Instant::now() + WAIT;
+        while exists(connection, address) {
+            assert!(Instant::now() < deadline, "{address} was not removed");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn kill_and_remove(connection: &Connection, address: &str) {
+        connection.call_terminal("terminal.kill", address);
+        connection.call_terminal("terminal.rm", address);
+    }
+
+    #[test]
+    fn a_live_pane_streams_output_refreshes_its_pid_and_is_removed_on_shutdown() {
+        if !enabled() {
+            return;
+        }
+        let _serial = lock(&SERIAL);
+        let mut pane = run("echo core-ready; exec sleep 30");
+        pane.wait_for_output("core-ready");
+        let pid = pane.terminal.pid.expect("terminal.run reports a pid");
+        assert_eq!(pane.terminal.handle.pid(), Some(pid));
+        assert_eq!(pane.pid.load(Ordering::Acquire), pid);
+
+        let life = Arc::clone(pane.life());
+        let restarted =
+            json!({"type": "restarted", "terminal": life.address, "data": {"pid": 4242}});
+        life.connection.on_event(&restarted);
+        assert_eq!(pane.terminal.handle.pid(), Some(4242));
+        assert_eq!(pane.pid.load(Ordering::Acquire), 4242);
+
+        pane.terminal.handle.shutdown();
+        assert_eq!(pane.wait_for_exit(), ChildExitReason::Interrupted);
+        wait_until_removed(&life.connection, &life.address);
+        assert!(pane
+            .terminal
+            .handle
+            .try_write_user_input(Bytes::from_static(b"x"))
+            .is_err());
+    }
+
+    #[test]
+    fn a_program_that_ends_reports_exited_once_and_is_removed() {
+        if !enabled() {
+            return;
+        }
+        let _serial = lock(&SERIAL);
+        let mut pane = run("echo short-lived; sleep 0.3");
+        pane.wait_for_output("short-lived");
+        let life = Arc::clone(pane.life());
+        assert_eq!(pane.wait_for_exit(), ChildExitReason::Exited);
+        wait_until_removed(&life.connection, &life.address);
+        assert!(lock(&life.connection.panes).get(&life.address).is_none());
+    }
+
+    #[test]
+    fn a_finished_event_ends_a_pane_whose_stream_stays_open() {
+        if !enabled() {
+            return;
+        }
+        let _serial = lock(&SERIAL);
+        let mut pane = run("echo waiting; exec sleep 30");
+        pane.wait_for_output("waiting");
+        let life = Arc::clone(pane.life());
+        let finished = json!({"type": "finished", "terminal": life.address,
+                              "data": {"reason": "exited", "exit_code": 0}});
+        life.connection.on_event(&finished);
+        assert!(
+            !pane.exit_reported_within(EVENT_EXIT_GRACE / 2),
+            "the stream's own close gets a grace period"
+        );
+        assert_eq!(pane.wait_for_exit(), ChildExitReason::Exited);
+        kill_and_remove(&life.connection, &life.address);
+    }
+
+    #[test]
+    fn a_lost_connection_ends_its_panes_and_the_next_spawn_reconnects() {
+        if !enabled() {
+            return;
+        }
+        let _serial = lock(&SERIAL);
+        let mut pane = run("echo before-loss; exec sleep 30");
+        pane.wait_for_output("before-loss");
+        let lost = Arc::clone(&pane.life().connection);
+        let address = pane.life().address.clone();
+        let _ = lock(&lost.child).kill();
+        assert_eq!(pane.wait_for_exit(), ChildExitReason::Interrupted);
+
+        let mut next = run("echo after-loss; exec sleep 30");
+        next.wait_for_output("after-loss");
+        let fresh = Arc::clone(&next.life().connection);
+        assert!(!Arc::ptr_eq(&lost, &fresh));
+        assert!(
+            exists(&fresh, &address),
+            "losing the connection keeps programs"
+        );
+        kill_and_remove(&fresh, &address);
+        next.terminal.handle.shutdown();
+        assert_eq!(next.wait_for_exit(), ChildExitReason::Interrupted);
+        wait_until_removed(&fresh, &next.life().address);
+    }
 }

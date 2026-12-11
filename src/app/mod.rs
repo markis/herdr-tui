@@ -69,6 +69,33 @@ pub(crate) struct OverlayPaneState {
     temp_files: Vec<std::path::PathBuf>,
 }
 
+/// Removes finished core records of this session; live terminals no pane took back keep running.
+#[cfg(unix)]
+fn remove_finished_core_records(runtimes: &crate::terminal::TerminalRuntimeRegistry) {
+    let claimed = runtimes
+        .values()
+        .filter_map(|runtime| runtime.core_terminal_key())
+        .map(str::to_owned)
+        .collect();
+    match crate::core_backend::remove_finished_records(&claimed) {
+        Ok(cleanup) => {
+            if cleanup.removed > 0 {
+                info!(
+                    removed = cleanup.removed,
+                    "removed finished herdr-core terminal records"
+                );
+            }
+            if cleanup.unclaimed_live > 0 {
+                info!(
+                    left_running = cleanup.unclaimed_live,
+                    "left unclaimed herdr-core terminals running"
+                );
+            }
+        }
+        Err(err) => tracing::warn!(%err, "cannot clean up herdr-core terminal records"),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AppPolicy {
     pub(crate) restore_session: bool,
@@ -468,6 +495,10 @@ impl App {
         } else {
             (Vec::new(), None, 0)
         };
+        #[cfg(unix)]
+        if policy.restore_session && crate::core_backend::enabled() {
+            remove_finished_core_records(&restored_terminal_runtimes);
+        }
 
         let agent_panel_sort = agent_panel_sort_from_config(config.ui.agent_panel_sort);
 

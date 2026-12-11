@@ -4,9 +4,6 @@
 //! their callers, and each attach or event channel feeds its own worker thread,
 //! so a slow or panicking handler stalls only its own stream.
 
-// Wired into the core backend by a later change.
-#![allow(dead_code)]
-
 use std::{
     collections::HashMap,
     fmt,
@@ -29,8 +26,6 @@ pub(crate) const KIND_DATA: u8 = 0;
 pub(crate) const KIND_CREDIT: u8 = 1;
 pub(crate) const KIND_CLOSE: u8 = 2;
 pub(crate) const KIND_RESIZE: u8 = 3;
-pub(crate) const KIND_FOCUS: u8 = 4;
-pub(crate) const KIND_FACTS: u8 = 5;
 pub(crate) const KIND_AUTOMATIC_INPUT: u8 = 6;
 pub(crate) const KIND_SIZE_CONTROL: u8 = 7;
 
@@ -66,20 +61,18 @@ pub(crate) struct CoreError {
     pub message: String,
     pub kind: Option<String>,
     pub hint: Option<String>,
-    pub data: Value,
 }
 
 impl CoreError {
     fn from_json(error: &Value) -> Self {
-        let data = error.get("data").cloned().unwrap_or(Value::Null);
+        let data = error.get("data").unwrap_or(&Value::Null);
         let text =
             |value: &Value, key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
         Self {
             code: error.get("code").and_then(Value::as_i64).unwrap_or(0),
             message: text(error, "message").unwrap_or_default(),
-            kind: text(&data, "kind"),
-            hint: text(&data, "hint"),
-            data,
+            kind: text(data, "kind"),
+            hint: text(data, "hint"),
         }
     }
 
@@ -103,8 +96,12 @@ impl CoreError {
 impl fmt::Display for CoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
-            Some(kind) => write!(f, "{} ({kind})", self.message),
-            None => write!(f, "{} (code {})", self.message, self.code),
+            Some(kind) => write!(f, "{} ({kind})", self.message)?,
+            None => write!(f, "{} (code {})", self.message, self.code)?,
+        }
+        match &self.hint {
+            Some(hint) => write!(f, ": {hint}"),
+            None => Ok(()),
         }
     }
 }
@@ -141,7 +138,8 @@ pub(crate) enum StreamEvent<'a> {
     Closed(Value),
 }
 
-pub(crate) type StreamHandler = Box<dyn FnMut(StreamEvent<'_>) + Send + 'static>;
+/// Gets the stream's own handle so it can answer terminal queries from inside the handler.
+pub(crate) type StreamHandler = Box<dyn FnMut(&StreamHandle, StreamEvent<'_>) + Send + 'static>;
 
 /// Notifications from an `events.subscribe` channel, in order. Events whose
 /// `seq` is not above the latest `missed` snapshot are dropped.
@@ -452,9 +450,7 @@ fn read_frames(inner: &Inner, reader: &mut BufReader<BoxReader>) -> String {
 /// A framed herdr-core connection shared by every pane and the event subscription.
 pub(crate) struct CoreClient {
     inner: Arc<Inner>,
-    hello: Value,
     features: Vec<String>,
-    methods: Vec<String>,
 }
 
 impl CoreClient {
@@ -489,39 +485,18 @@ impl CoreClient {
                 "herdr-core hello did not switch to framed mode",
             ));
         }
-        let strings = |key: &str| -> Vec<String> {
-            hello
-                .get(key)
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        let features = strings("features");
-        let methods = strings("methods");
-        Ok(Self {
-            inner,
-            hello,
-            features,
-            methods,
-        })
-    }
-
-    pub(crate) fn hello(&self) -> &Value {
-        &self.hello
-    }
-
-    pub(crate) fn features(&self) -> &[String] {
-        &self.features
-    }
-
-    pub(crate) fn methods(&self) -> &[String] {
-        &self.methods
+        let features = hello
+            .get("features")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(Self { inner, features })
     }
 
     pub(crate) fn has_feature(&self, feature: &str) -> bool {
@@ -560,18 +535,15 @@ impl CoreClient {
         Ok((reply, StreamHandle { shared }))
     }
 
-    /// `events.subscribe`, then delivers its notifications to `handler` on its own thread.
-    pub(crate) fn subscribe(
-        &self,
-        params: Value,
-        handler: EventHandler,
-    ) -> io::Result<(Value, EventSubscription)> {
+    /// `events.subscribe`, then delivers its notifications to `handler` on its own thread
+    /// until the core or the connection ends the channel.
+    pub(crate) fn subscribe(&self, params: Value, handler: EventHandler) -> io::Result<Value> {
         let reply = self.call("events.subscribe", params)?;
         let channel = reply_channel(&reply, "events.subscribe")?;
-        let shared = self.open_channel(channel, false, move |shared, rx| {
+        self.open_channel(channel, false, move |shared, rx| {
             run_event_worker(shared, rx, handler)
         })?;
-        Ok((reply, EventSubscription { shared }))
+        Ok(reply)
     }
 
     fn open_channel(
@@ -698,19 +670,6 @@ pub(crate) struct StreamHandle {
 }
 
 impl StreamHandle {
-    pub(crate) fn channel(&self) -> u32 {
-        self.shared.channel
-    }
-
-    /// Whether AUTOMATIC_INPUT was negotiated by both `hello` and the attach reply.
-    pub(crate) fn automatic_input(&self) -> bool {
-        self.shared.automatic_input
-    }
-
-    pub(crate) fn is_open(&self) -> bool {
-        self.shared.open.load(Ordering::Acquire)
-    }
-
     pub(crate) fn send_data(&self, bytes: &[u8]) -> io::Result<()> {
         self.shared.send_chunked(KIND_DATA, bytes)
     }
@@ -731,44 +690,6 @@ impl StreamHandle {
         payload[2..].copy_from_slice(&rows.to_le_bytes());
         self.shared.send(KIND_RESIZE, &payload)
     }
-
-    pub(crate) fn focus(&self, focused: bool) -> io::Result<()> {
-        self.shared.send(KIND_FOCUS, &[u8::from(focused)])
-    }
-
-    pub(crate) fn facts(&self, facts: &Value) -> io::Result<()> {
-        let payload = serde_json::to_vec(facts).map_err(io::Error::other)?;
-        self.shared.send(KIND_FACTS, &payload)
-    }
-
-    /// Extra credit beyond the automatic acknowledgement after each handler call.
-    pub(crate) fn credit(&self, bytes: u32) -> io::Result<()> {
-        self.shared.send(KIND_CREDIT, &bytes.to_le_bytes())
-    }
-
-    /// Detaches; the handler later gets `Closed(null)` from the core's answer.
-    pub(crate) fn close(&self) -> io::Result<()> {
-        self.shared.close()
-    }
-}
-
-/// An `events.subscribe` channel.
-pub(crate) struct EventSubscription {
-    shared: Arc<StreamShared>,
-}
-
-impl EventSubscription {
-    pub(crate) fn channel(&self) -> u32 {
-        self.shared.channel
-    }
-
-    pub(crate) fn is_open(&self) -> bool {
-        self.shared.open.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn close(&self) -> io::Result<()> {
-        self.shared.close()
-    }
 }
 
 fn deliver<T>(handler: &mut dyn FnMut(T), value: T) -> bool {
@@ -785,8 +706,11 @@ fn run_stream_worker(
     mut handler: StreamHandler,
 ) {
     let mut healthy = true;
+    let stream = StreamHandle {
+        shared: shared.clone(),
+    };
     let mut call = |event: StreamEvent<'_>, healthy: &mut bool| {
-        if *healthy && !deliver(&mut handler, event) {
+        if *healthy && !deliver(&mut |event| handler(&stream, event), event) {
             *healthy = false;
             shared.handler_panicked();
         }
@@ -939,7 +863,6 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
     use std::sync::Condvar;
-    use std::time::Instant;
 
     const WAIT: Duration = Duration::from_secs(5);
 
@@ -1120,7 +1043,7 @@ mod tests {
 
     fn recording_handler() -> (StreamHandler, mpsc::Receiver<String>) {
         let (tx, rx) = mpsc::channel();
-        let handler: StreamHandler = Box::new(move |event| {
+        let handler: StreamHandler = Box::new(move |_, event| {
             let text = match event {
                 StreamEvent::Data(bytes) => format!("data:{}", String::from_utf8_lossy(bytes)),
                 StreamEvent::Closed(reason) => format!("closed:{reason}"),
@@ -1137,16 +1060,15 @@ mod tests {
     }
 
     #[test]
-    fn hello_negotiates_framed_mode_and_exposes_features_and_methods() {
+    fn hello_negotiates_framed_mode_and_exposes_features() {
         let (client, fake) = FakeCore::start(&["automatic_input", "size_control"]);
         let hello = fake.hello.recv_timeout(WAIT).unwrap();
         assert_eq!(hello["method"], "hello");
         assert_eq!(hello["params"]["framed"], true);
         assert_eq!(hello["params"]["generation"], PROTOCOL_GENERATION);
-        assert_eq!(client.features(), ["automatic_input", "size_control"]);
         assert!(client.has_feature(FEATURE_AUTOMATIC_INPUT));
-        assert!(client.methods().iter().any(|m| m == "terminal.attach"));
-        assert_eq!(client.hello()["version"], "0.0.0-test");
+        assert!(client.has_feature("size_control"));
+        assert!(!client.has_feature("resize_notifications"));
         assert!(!client.is_closed());
     }
 
@@ -1188,6 +1110,10 @@ mod tests {
             let core = core_error(&err).unwrap();
             assert_eq!(core.hint.as_deref(), Some("list them with hc ls"));
             assert_eq!(core.message, "no terminal t9");
+            assert_eq!(
+                err.to_string(),
+                "no terminal t9 (not_found): list them with hc ls"
+            );
 
             let call = scope.spawn(|| client.call("nope", json!({})));
             let request = fake.next_call();
@@ -1220,7 +1146,7 @@ mod tests {
         let (client, fake) = FakeCore::start(&[]);
         let (gate_tx, gate_rx) = mpsc::channel::<()>();
         let (seen_tx, seen_rx) = mpsc::channel();
-        let slow: StreamHandler = Box::new(move |event| {
+        let slow: StreamHandler = Box::new(move |_, event| {
             if let StreamEvent::Data(bytes) = &event {
                 let _ = seen_tx.send(bytes.len());
                 let _ = gate_rx.recv();
@@ -1256,17 +1182,8 @@ mod tests {
 
         fast_stream.send_data(b"ls\r").unwrap();
         fast_stream.resize(100, 30).unwrap();
-        fast_stream.focus(true).unwrap();
-        fast_stream.facts(&json!({"fg": "#ffffff"})).unwrap();
-        fast_stream.credit(42).unwrap();
         assert_eq!(fake.next_frame(), (8, KIND_DATA, b"ls\r".to_vec()));
         assert_eq!(fake.next_frame(), (8, KIND_RESIZE, vec![100, 0, 30, 0]));
-        assert_eq!(fake.next_frame(), (8, KIND_FOCUS, vec![1]));
-        assert_eq!(
-            fake.next_frame(),
-            (8, KIND_FACTS, br##"{"fg":"#ffffff"}"##.to_vec())
-        );
-        assert_eq!(credit_of(&fake.next_frame()), 42);
 
         fake.send(
             8,
@@ -1278,24 +1195,41 @@ mod tests {
             closed.starts_with("closed:") && closed.contains("\"exited\""),
             "{closed}"
         );
-        let deadline = Instant::now() + WAIT;
-        while fast_stream.is_open() && Instant::now() < deadline {
-            thread::yield_now();
-        }
         assert_eq!(
             fast_stream.send_data(b"x").unwrap_err().kind(),
             io::ErrorKind::NotConnected
         );
+        drop(slow_stream);
+    }
 
-        slow_stream.close().unwrap();
-        assert_eq!(fake.next_frame(), (7, KIND_CLOSE, Vec::new()));
-        assert!(slow_stream.send_data(b"x").is_err());
+    #[test]
+    fn a_handler_answers_queries_on_its_own_stream_even_before_attach_returns() {
+        let (client, fake) = FakeCore::start(&["automatic_input"]);
+        let answering: StreamHandler = Box::new(|stream, event| {
+            if let StreamEvent::Data(b"\x1b[6n") = event {
+                stream.send_automatic_input(b"\x1b[1;1R").unwrap();
+            }
+        });
+        thread::scope(|scope| {
+            let attaching = scope.spawn(|| {
+                client.attach(json!({"terminal": "t1", "cols": 80, "rows": 24}), answering)
+            });
+            let call = fake.next_call();
+            fake.send(5, KIND_DATA, b"\x1b[6n");
+            fake.reply(&call, json!({"channel": 5, "automatic_input": true}));
+            attaching.join().unwrap().unwrap();
+        });
+        assert_eq!(
+            fake.next_frame(),
+            (5, KIND_AUTOMATIC_INPUT, b"\x1b[1;1R".to_vec())
+        );
+        assert_eq!(credit_of(&fake.next_frame()), 4);
     }
 
     #[test]
     fn a_panicking_handler_detaches_its_stream_only() {
         let (client, fake) = FakeCore::start(&[]);
-        let _boom = fake.attach(&client, 3, false, Box::new(|_| panic!("handler bug")));
+        let _boom = fake.attach(&client, 3, false, Box::new(|_, _| panic!("handler bug")));
         let (handler, rx) = recording_handler();
         let _ok = fake.attach(&client, 4, false, handler);
 
@@ -1321,7 +1255,6 @@ mod tests {
             let (client, fake) = FakeCore::start(features);
             let (handler, _rx) = recording_handler();
             let stream = fake.attach(&client, 2, reply, handler);
-            assert_eq!(stream.automatic_input(), kind == KIND_AUTOMATIC_INPUT);
             stream.send_automatic_input(b"\x1b[1;1R").unwrap();
             assert_eq!(fake.next_frame(), (2, kind, b"\x1b[1;1R".to_vec()));
         }
@@ -1358,17 +1291,15 @@ mod tests {
         let (early, rest) = stream.split_at(70);
         let (middle, late) = rest.split_at(rest.len() / 2);
 
-        let subscription = thread::scope(|scope| {
+        thread::scope(|scope| {
             let subscribing = scope.spawn(|| client.subscribe(json!({}), handler));
             let call = fake.next_call();
             assert_eq!(call["method"], "events.subscribe");
             fake.send(9, KIND_DATA, early);
             fake.reply(&call, json!({"seq": 0, "terminals": [], "channel": 9}));
-            let (reply, subscription) = subscribing.join().unwrap().unwrap();
+            let reply = subscribing.join().unwrap().unwrap();
             assert_eq!(reply["seq"], 0);
-            subscription
         });
-        assert_eq!(subscription.channel(), 9);
         fake.send(9, KIND_DATA, middle);
         fake.send(9, KIND_DATA, late);
 
@@ -1403,7 +1334,7 @@ mod tests {
         let (handler, rx) = recording_handler();
         let stream = fake.attach(&client, 3, false, handler);
         let (events_tx, events_rx) = mpsc::channel();
-        let subscription = thread::scope(|scope| {
+        thread::scope(|scope| {
             let subscribing = scope.spawn(|| {
                 client.subscribe(
                     json!({}),
@@ -1414,7 +1345,7 @@ mod tests {
             });
             let call = fake.next_call();
             fake.reply(&call, json!({"seq": 0, "terminals": [], "channel": 4}));
-            subscribing.join().unwrap().unwrap().1
+            subscribing.join().unwrap().unwrap();
         });
 
         thread::scope(|scope| {
@@ -1438,6 +1369,5 @@ mod tests {
             io::ErrorKind::NotConnected
         );
         assert!(stream.send_data(b"x").is_err());
-        assert!(!subscription.is_open());
     }
 }

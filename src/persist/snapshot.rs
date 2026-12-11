@@ -111,6 +111,9 @@ pub struct PaneSnapshot {
     pub agent_resume: Option<PaneAgentResumeSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_argv: Option<Vec<String>>,
+    /// The `herdr.terminal` label of the core terminal running this pane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_terminal: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -350,6 +353,10 @@ fn capture_tab(
             })
             .unwrap_or_default();
         let launch_argv = terminal.and_then(|terminal| terminal.launch_argv.clone());
+        let core_terminal = terminal_id
+            .and_then(|id| terminal_runtimes.get(id))
+            .and_then(|runtime| runtime.core_terminal_key())
+            .map(str::to_owned);
         let agent_session = terminal.and_then(|terminal| {
             if let Some(authority) = terminal.hook_authority.as_ref() {
                 if let Some(session_ref) = authority.session_ref.as_ref() {
@@ -388,6 +395,7 @@ fn capture_tab(
                 agent_session,
                 agent_resume,
                 launch_argv,
+                core_terminal,
             },
         );
     }
@@ -595,6 +603,22 @@ mod tests {
     }
 
     #[test]
+    fn pane_core_terminal_key_is_optional_and_omitted_when_absent() {
+        let saved: PaneSnapshot = serde_json::from_str(r#"{"cwd": "/tmp"}"#).unwrap();
+        assert_eq!(saved.core_terminal, None);
+        let json = serde_json::to_value(&saved).unwrap();
+        assert!(json.get("core_terminal").is_none(), "{json}");
+
+        let keyed: PaneSnapshot =
+            serde_json::from_str(r#"{"cwd": "/tmp", "core_terminal": "hk_1"}"#).unwrap();
+        assert_eq!(keyed.core_terminal.as_deref(), Some("hk_1"));
+        assert_eq!(
+            serde_json::to_value(&keyed).unwrap()["core_terminal"],
+            "hk_1"
+        );
+    }
+
+    #[test]
     fn managed_agent_snapshot_omits_pending_and_persists_active_ownership() {
         let mut state = state_with_workspaces(&["managed-snapshot"]);
         let root = state.workspaces[0].tabs[0].root_pane;
@@ -707,6 +731,7 @@ mod tests {
                 agent_session: None,
                 agent_resume: None,
                 launch_argv: None,
+                core_terminal: None,
             },
         );
         panes.insert(
@@ -719,6 +744,7 @@ mod tests {
                 agent_session: None,
                 agent_resume: None,
                 launch_argv: None,
+                core_terminal: None,
             },
         );
 
@@ -1405,6 +1431,7 @@ mod tests {
                 agent_session: None,
                 agent_resume: None,
                 launch_argv: None,
+                core_terminal: None,
             },
         );
         panes.insert(
@@ -1419,6 +1446,7 @@ mod tests {
                 agent_session: None,
                 agent_resume: None,
                 launch_argv: None,
+                core_terminal: None,
             },
         );
 
