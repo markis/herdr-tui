@@ -374,6 +374,10 @@ pub(crate) trait SharedBackend: DocStore + Send {
     }
     /// Labels a terminal kept from a saved pane for the space and tab it now sits in.
     fn place_terminal(&mut self, _address: &str, _key: &str, _space: &str, _tab: &str) {}
+    /// Addresses of every terminal that has not finished, whoever started it.
+    fn live_addresses(&mut self) -> Result<std::collections::HashSet<String>, String> {
+        Err("listing terminals is not supported here".into())
+    }
 }
 
 /// A running terminal a saved pane can take back.
@@ -414,6 +418,12 @@ pub(crate) struct SharedWrites {
     pub view: Option<crate::persist::SharedLayoutSnapshot>,
     /// Workspaces whose creation events the caller emits itself.
     pub announced_by_caller: std::collections::HashSet<String>,
+    /// The layout recorded when a stop ended every pane, until a start brings it back.
+    pub stopped: Option<crate::persist::StoppedSharedLayout>,
+    /// This start brought the stopped layout back; saved at once.
+    pub revived: bool,
+    /// Why this start could not bring the stopped layout back, shown once it has applied.
+    pub revive_failure: Option<String>,
 }
 
 #[cfg(unix)]
@@ -487,6 +497,10 @@ impl SharedBackend for CoreBackend {
                 )
             })
             .collect())
+    }
+
+    fn live_addresses(&mut self) -> Result<std::collections::HashSet<String>, String> {
+        crate::core_backend::live_addresses().map_err(|err| err.to_string())
     }
 
     fn place_terminal(&mut self, address: &str, key: &str, space: &str, tab: &str) {

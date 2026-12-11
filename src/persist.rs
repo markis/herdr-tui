@@ -20,6 +20,6 @@ pub use self::snapshot::{
     capture, capture_history, capture_shared, DirectionSnapshot, LayoutSnapshot,
     PaneAgentResumeSnapshot, PaneAgentSessionSnapshot, PaneSnapshot, SessionHistorySnapshot,
     SessionSnapshot, SharedLayoutSnapshot, SharedPaneSnapshot, SharedSpaceSnapshot,
-    SharedTabSnapshot, TabSnapshot, WorkspaceSnapshot,
+    SharedTabSnapshot, StoppedSharedLayout, TabSnapshot, WorkspaceSnapshot,
 };
 pub(crate) use self::writer::SessionWriter;

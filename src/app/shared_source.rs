@@ -43,7 +43,23 @@ impl App {
         saved_active: Option<usize>,
         private: Option<SharedLayoutSnapshot>,
     ) {
-        let private = private.unwrap_or_default();
+        let mut private = private.unwrap_or_default();
+        if let Some(stopped) = private.stopped.take() {
+            // The record from the stop holds the private data as it was before panes ended.
+            let mut layout = stopped.layout.clone();
+            layout.active_space = layout.active_space.or(private.active_space.take());
+            for (key, space) in std::mem::take(&mut private.spaces) {
+                layout.spaces.entry(key).or_insert(space);
+            }
+            for (key, tab) in std::mem::take(&mut private.tabs) {
+                layout.tabs.entry(key).or_insert(tab);
+            }
+            for (key, pane) in std::mem::take(&mut private.panes) {
+                layout.panes.entry(key).or_insert(pane);
+            }
+            private = layout;
+            self.shared_layout.stopped = Some(*stopped);
+        }
         self.shared_layout.private = private.panes.clone().into_iter().collect();
         let mut view = private;
         if let Some(space) = saved_active
@@ -93,6 +109,10 @@ impl App {
             ws.id
                 .get_or_insert_with(crate::workspace::generate_workspace_id);
         }
+        let (value, version) = match self.shared_layout.stopped.clone() {
+            Some(stopped) => self.revive_stopped_layout(&stopped, value, version),
+            None => self.close_dead_shared_panes(value, version),
+        };
         let layout = SharedLayout::decode(value.clone(), version);
         let readable =
             layout.index.is_ok() && crate::shared_layout::validate::validate(&value).is_ok();
@@ -117,7 +137,13 @@ impl App {
         self.shared_layout.reserved = Default::default();
         crate::workspace::reserve_workspace_ids(&self.state.workspaces);
         self.apply_saved_view();
-        self.schedule_session_save();
+        self.show_revive_failure();
+        if std::mem::take(&mut self.shared_layout.revived) {
+            // The record of the stop is cleared on disk before anything else can happen.
+            self.save_session_now();
+        } else {
+            self.schedule_session_save();
+        }
     }
 
     fn keep_aside(&mut self, saved: &[WorkspaceSnapshot], indices: &[usize]) {
@@ -742,18 +768,19 @@ impl App {
                     .or_insert_with(|| pane.clone());
             }
         }
+        shared.stopped = self.shared_layout.stopped.clone().map(Box::new);
         shared
     }
 }
 
-fn home_dir() -> PathBuf {
+pub(super) fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
@@ -768,20 +795,22 @@ mod tests {
     use crate::shared_layout::write::{DocStore, LiveTerminal, SharedBackend};
 
     #[derive(Default)]
-    struct Shared {
-        store: FakeStore,
-        runs: Vec<TerminalSpec>,
-        killed: Vec<String>,
-        placed: Vec<(String, String, String)>,
-        live: HashMap<String, LiveTerminal>,
-        next: usize,
+    pub(crate) struct Shared {
+        pub(crate) store: FakeStore,
+        pub(crate) runs: Vec<TerminalSpec>,
+        pub(crate) killed: Vec<String>,
+        pub(crate) placed: Vec<(String, String, String)>,
+        pub(crate) live: HashMap<String, LiveTerminal>,
+        /// Addresses of running terminals; None makes listing them fail.
+        pub(crate) alive: Option<std::collections::HashSet<String>>,
+        pub(crate) next: usize,
     }
 
     #[derive(Clone, Default)]
-    struct FakeBackend(Arc<Mutex<Shared>>);
+    pub(crate) struct FakeBackend(pub(crate) Arc<Mutex<Shared>>);
 
     impl FakeBackend {
-        fn with(value: Value, version: u64) -> Self {
+        pub(crate) fn with(value: Value, version: u64) -> Self {
             let backend = Self::default();
             {
                 let mut shared = backend.0.lock().unwrap();
@@ -791,7 +820,7 @@ mod tests {
             backend
         }
 
-        fn doc(&self) -> (Value, u64, usize) {
+        pub(crate) fn doc(&self) -> (Value, u64, usize) {
             let shared = self.0.lock().unwrap();
             (
                 shared.store.value.clone(),
@@ -827,6 +856,15 @@ mod tests {
             Ok(self.0.lock().unwrap().live.clone())
         }
 
+        fn live_addresses(&mut self) -> Result<std::collections::HashSet<String>, String> {
+            self.0
+                .lock()
+                .unwrap()
+                .alive
+                .clone()
+                .ok_or_else(|| "core is down".to_owned())
+        }
+
         fn place_terminal(&mut self, address: &str, key: &str, space: &str, _tab: &str) {
             self.0.lock().unwrap().placed.push((
                 address.to_owned(),
@@ -836,7 +874,7 @@ mod tests {
         }
     }
 
-    fn app(backend: &FakeBackend) -> App {
+    pub(crate) fn app(backend: &FakeBackend) -> App {
         let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = App::new(
             &Config::default(),

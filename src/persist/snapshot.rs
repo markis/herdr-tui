@@ -46,6 +46,18 @@ pub struct SharedLayoutSnapshot {
     /// By terminal address.
     #[serde(default)]
     pub panes: std::collections::BTreeMap<String, SharedPaneSnapshot>,
+    /// Set when a stop ended every pane; cleared once the next start has brought them back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<Box<StoppedSharedLayout>>,
+}
+
+/// The shared layout as herdr had it when a stop ended its panes.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StoppedSharedLayout {
+    /// herdr-app's document as applied at the stop.
+    pub document: serde_json::Value,
+    /// The private side at the stop, with each pane's folder.
+    pub layout: SharedLayoutSnapshot,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -86,6 +98,9 @@ pub struct SharedPaneSnapshot {
     pub launch_argv: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub core_pid: Option<u32>,
+    /// The pane's working folder when saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -426,6 +441,7 @@ pub fn capture_shared(
                         agent_resume: saved.agent_resume.clone(),
                         launch_argv: saved.launch_argv.clone(),
                         core_pid: saved.core_pid,
+                        cwd: Some(saved.cwd.clone()),
                     },
                 );
             }

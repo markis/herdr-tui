@@ -315,6 +315,8 @@ impl HeadlessServer {
         info!(%reason, detach = self.detaching, "server shutdown initiated");
         self.shutting_down = true;
         if !self.detaching {
+            // Recorded before the panes end, so the next start brings every shared pane back.
+            self.app.record_shared_layout_stop();
             // Shared panes end with the server as native panes do; the document is left as it is.
             self.app.kill_shared_layout_terminals();
         }

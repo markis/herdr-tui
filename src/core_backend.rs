@@ -1318,6 +1318,21 @@ pub(crate) fn session_terminals() -> io::Result<Vec<SessionTerminal>> {
         .collect())
 }
 
+/// Addresses of every terminal core has not finished, whoever started it.
+pub(crate) fn live_addresses() -> io::Result<HashSet<String>> {
+    let connection = connection()?;
+    let listed = connection.client.call("terminal.list", json!({}))?;
+    Ok(listed
+        .get("terminals")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter(|terminal| terminal.get("state").and_then(Value::as_str) != Some("finished"))
+        .filter_map(|terminal| Some(terminal.get("address")?.as_str()?.to_owned()))
+        .collect())
+}
+
 fn label<'a>(terminal: &'a Value, key: &str) -> Option<&'a str> {
     terminal.get("labels")?.get(key)?.as_str()
 }

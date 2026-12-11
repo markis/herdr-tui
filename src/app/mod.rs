@@ -23,6 +23,7 @@ mod mirror;
 mod popup;
 mod runtime;
 mod session;
+mod shared_revive;
 mod shared_source;
 pub mod state;
 mod tab_bar_status;
