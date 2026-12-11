@@ -253,6 +253,19 @@ pub(crate) fn stop_active_server() -> Result<(), String> {
     )
 }
 
+/// Ends the active server but leaves its core-backed pane programs running.
+pub(crate) fn detach_active_server() -> Result<(), String> {
+    let socket_path = active_api_socket_path();
+    let client_socket_path = crate::server::socket_paths::client_socket_path();
+    end_server_with_timeout(
+        "server.detach",
+        socket_path.clone(),
+        vec![socket_path, client_socket_path],
+        STOP_WAIT_TIMEOUT,
+        "server",
+    )
+}
+
 fn stop_session_with_timeout(name: Option<&str>, timeout: Duration) -> Result<SessionInfo, String> {
     let socket_path = api_socket_path_for(name);
     let client_socket_path = client_socket_path_for(name);
@@ -272,10 +285,26 @@ fn stop_socket_with_timeout(
     timeout: Duration,
     label: &str,
 ) -> Result<(), String> {
+    end_server_with_timeout(
+        "server.stop",
+        socket_path,
+        stopped_socket_paths,
+        timeout,
+        label,
+    )
+}
+
+fn end_server_with_timeout(
+    method: &str,
+    socket_path: PathBuf,
+    stopped_socket_paths: Vec<PathBuf>,
+    timeout: Duration,
+    label: &str,
+) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
     let request = serde_json::json!({
-        "id": "cli:session:stop",
-        "method": "server.stop",
+        "id": if method == "server.stop" { "cli:session:stop" } else { "cli:server:detach" },
+        "method": method,
         "params": {}
     });
     let stream = crate::ipc::connect_local_stream(&socket_path).map_err(|err| {
@@ -287,6 +316,11 @@ fn stop_socket_with_timeout(
     let stop_response = send_stop_request(stream, &request, deadline)?;
     if let Some(response) = stop_response {
         if let Some(error) = response.get("error") {
+            if method != "server.stop" {
+                if let Some(message) = error.get("message").and_then(|m| m.as_str()) {
+                    return Err(message.to_string());
+                }
+            }
             return Err(error.to_string());
         }
     }

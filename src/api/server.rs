@@ -494,9 +494,10 @@ fn handle_connection_with_stop(
         }
         method_body => {
             let (response_write_tx, response_write_rx) = std::sync::mpsc::channel();
-            let stop_caller = matches!(method_body, Method::ServerStop(_))
-                .then(|| crate::platform::local_stream_peer_description(&stream))
-                .flatten();
+            let stop_caller =
+                matches!(method_body, Method::ServerStop(_) | Method::ServerDetach(_))
+                    .then(|| crate::platform::local_stream_peer_description(&stream))
+                    .flatten();
             let response = handle_request(
                 Request {
                     id: request_id.clone(),
@@ -598,6 +599,15 @@ fn handle_request(
             })
             .unwrap_or_else(|_| "{}".to_string());
         }
+    } else if matches!(&request.method, Method::ServerDetach(_)) {
+        if let Some(server_stop) = server_stop {
+            return request_detach(
+                request.id,
+                server_stop,
+                stop_caller,
+                crate::core_backend::enabled(),
+            );
+        }
     } else if server_stop.is_some_and(ServerStop::is_requested) {
         return error_response_json(
             request.id,
@@ -607,6 +617,42 @@ fn handle_request(
     }
 
     dispatch_to_app(request, api_tx, None, response_write_complete, None)
+}
+
+pub(crate) const DETACH_UNSUPPORTED: &str = "detach_unsupported";
+const DETACH_UNSUPPORTED_MESSAGE: &str = "server detach needs the herdr-core backend: on the PTY backend pane programs end with the server, so nothing was stopped. Use `herdr server stop` to end the server and its programs, or turn on the core backend ([core] enabled = true) to keep programs running across restarts";
+
+/// Detach keeps programs alive only when they run in herdr-core.
+pub(crate) fn detach_supported() -> Result<(), &'static str> {
+    detach_supported_on(crate::core_backend::enabled())
+}
+
+fn detach_supported_on(core_backend: bool) -> Result<(), &'static str> {
+    if core_backend {
+        Ok(())
+    } else {
+        Err(DETACH_UNSUPPORTED_MESSAGE)
+    }
+}
+
+fn request_detach(
+    id: String,
+    server_stop: &ServerStop,
+    caller: Option<String>,
+    core_backend: bool,
+) -> String {
+    if let Err(message) = detach_supported_on(core_backend) {
+        return error_response_json(id, DETACH_UNSUPPORTED, message.into());
+    }
+    if server_stop.is_requested() {
+        return error_response_json(id, "server_unavailable", "server is shutting down".into());
+    }
+    server_stop.request(ShutdownReason::ApiDetach { caller });
+    serde_json::to_string(&SuccessResponse {
+        id,
+        result: ResponseResult::Ok {},
+    })
+    .unwrap_or_else(|_| "{}".to_string())
 }
 
 pub(crate) fn api_method_name(method: &Method) -> &'static str {
@@ -1415,6 +1461,52 @@ mod tests {
         let parsed: SuccessResponse = serde_json::from_str(&response).unwrap();
         assert_eq!(parsed.id, "req_1");
         assert!(matches!(parsed.result, ResponseResult::Pong { .. }));
+    }
+
+    #[test]
+    fn server_detach_on_core_requests_a_detaching_shutdown() {
+        let stop = ServerStop::default();
+        let response = request_detach("detach".into(), &stop, Some("pid 42 (herdr)".into()), true);
+
+        let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(response["id"], "detach");
+        assert_eq!(response["result"]["type"], "ok");
+        assert!(stop.is_requested());
+        assert_eq!(
+            stop.take_reason(),
+            Some(ShutdownReason::ApiDetach {
+                caller: Some("pid 42 (herdr)".into())
+            })
+        );
+    }
+
+    #[test]
+    fn server_detach_on_the_pty_backend_is_refused_and_stops_nothing() {
+        let stop = ServerStop::default();
+        let response = request_detach("detach".into(), &stop, None, false);
+
+        let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(response["error"]["code"], DETACH_UNSUPPORTED);
+        let message = response["error"]["message"].as_str().unwrap();
+        assert!(message.contains("herdr server stop"), "{message}");
+        assert!(message.contains("core backend"), "{message}");
+        assert!(message.contains("nothing was stopped"), "{message}");
+        assert!(!stop.is_requested());
+        assert_eq!(stop.take_reason(), None);
+    }
+
+    #[test]
+    fn server_detach_after_a_stop_does_not_change_the_reason() {
+        let stop = ServerStop::default();
+        stop.request(ShutdownReason::ApiStop { caller: None });
+        let response = request_detach("detach".into(), &stop, None, true);
+
+        let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(response["error"]["code"], "server_unavailable");
+        assert_eq!(
+            stop.take_reason(),
+            Some(ShutdownReason::ApiStop { caller: None })
+        );
     }
 
     #[test]

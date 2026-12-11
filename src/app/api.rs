@@ -1011,6 +1011,16 @@ impl App {
                 };
                 return serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string());
             }
+            Method::ServerDetach(_) => {
+                let (code, message) = match crate::api::detach_supported() {
+                    Err(message) => (crate::api::DETACH_UNSUPPORTED, message),
+                    Ok(()) => (
+                        "unsupported_in_app_mode",
+                        "server detach is only supported by the headless server",
+                    ),
+                };
+                return responses::encode_error(request.id, code, message);
+            }
             Method::ServerReloadConfig(_) => {
                 let report = self.reload_config();
                 SuccessResponse {

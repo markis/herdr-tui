@@ -14,6 +14,7 @@ pub(super) fn run_server_command(args: &[String]) -> std::io::Result<Option<i32>
 
     match subcommand {
         "stop" => server_stop(&args[1..]).map(Some),
+        "detach" => server_detach(&args[1..]).map(Some),
         "live-handoff" => server_live_handoff(&args[1..]).map(Some),
         "--handoff-import" => Ok(None),
         "reload-config" => server_reload_config(&args[1..]).map(Some),
@@ -42,6 +43,25 @@ fn server_stop(args: &[String]) -> std::io::Result<i32> {
     }
 
     match crate::session::stop_active_server() {
+        Ok(()) => Ok(0),
+        Err(err) => {
+            eprintln!("{err}");
+            Ok(1)
+        }
+    }
+}
+
+fn server_detach(args: &[String]) -> std::io::Result<i32> {
+    if !args.is_empty() {
+        eprintln!("usage: herdr server detach");
+        return Ok(2);
+    }
+
+    if super::target::is_remote() {
+        return super::send_ok_request(Method::ServerDetach(EmptyParams::default()));
+    }
+
+    match crate::session::detach_active_server() {
         Ok(()) => Ok(0),
         Err(err) => {
             eprintln!("{err}");
@@ -260,6 +280,7 @@ fn print_server_help() {
     #[cfg(windows)]
     eprintln!("  herdr server --allow-unelevated-clients  allow ordinary same-account clients to control an elevated server");
     eprintln!("  herdr server stop           stop the running server via the API socket");
+    eprintln!("  herdr server detach         stop the server but keep pane programs running (core backend)");
     eprintln!("  herdr server live-handoff   hand off live panes to a new local server");
     eprintln!("  herdr server reload-config  reload config.toml in the running server");
     eprintln!("  herdr server agent-manifests [--json]  show agent detection manifest status");

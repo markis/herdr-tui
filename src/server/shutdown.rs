@@ -9,7 +9,13 @@ use crate::platform::ServerQuitSignal;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ShutdownReason {
     Signal(ServerQuitSignal),
-    ApiStop { caller: Option<String> },
+    ApiStop {
+        caller: Option<String>,
+    },
+    /// End the server only; core-backed programs keep running for the next server.
+    ApiDetach {
+        caller: Option<String>,
+    },
     HostShutdown,
     Unknown,
 }
@@ -22,6 +28,10 @@ impl std::fmt::Display for ShutdownReason {
                 caller: Some(caller),
             } => write!(f, "server.stop request from {caller}"),
             Self::ApiStop { caller: None } => f.write_str("server.stop request"),
+            Self::ApiDetach {
+                caller: Some(caller),
+            } => write!(f, "server.detach request from {caller}"),
+            Self::ApiDetach { caller: None } => f.write_str("server.detach request"),
             Self::HostShutdown => f.write_str("host shutdown"),
             Self::Unknown => f.write_str("unknown"),
         }

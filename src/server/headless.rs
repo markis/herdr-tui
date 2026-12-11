@@ -243,6 +243,8 @@ pub struct HeadlessServer {
     effective_size: (u16, u16),
     /// Flag set when shutdown is initiated.
     shutting_down: bool,
+    /// Shutdown came from `server.detach`: programs keep running in core.
+    detaching: bool,
     /// Flag set while exporting live PTYs to a replacement server.
     handoff_in_progress: bool,
     /// Imported panes get one app-safe resize nudge after the first client attaches.
@@ -386,6 +388,7 @@ impl HeadlessServer {
             headless_size,
             effective_size: headless_size,
             shutting_down: false,
+            detaching: false,
             host_shutdown_requested: Arc::new(AtomicBool::new(false)),
             host_shutdown_intent: Default::default(),
             #[cfg(test)]
@@ -694,7 +697,11 @@ impl HeadlessServer {
         }
 
         // Save session on exit.
-        if self.app.policy.persist_session {
+        if self.detaching {
+            // Saved before the runtimes let go, so every pane's terminal key and pid are recorded.
+            self.app.save_session_now();
+            self.app.detach_core_terminals();
+        } else if self.app.policy.persist_session {
             self.app.save_session_on_shutdown();
         }
 
@@ -2981,7 +2988,9 @@ impl HeadlessServer {
         let skip_default_workspace = skip_default_workspace_for_request
             || matches!(
                 &msg.request.method,
-                api::schema::Method::ServerStop(_) | api::schema::Method::ServerLiveHandoff(_)
+                api::schema::Method::ServerStop(_)
+                    | api::schema::Method::ServerDetach(_)
+                    | api::schema::Method::ServerLiveHandoff(_)
             );
         changed |= self.drain_all_internal_events_with_forwarding();
         if self.host_shutdown_requested() {

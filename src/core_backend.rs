@@ -916,7 +916,8 @@ impl CoreIoHandle {
 }
 
 impl CoreIoHandle {
-    fn detach(&self) {
+    /// Stops viewing the terminal without killing or removing it; later shutdowns are no-ops.
+    pub(crate) fn detach(&self) {
         let life = &self.life;
         let _transition = lock(&life.transition);
         life.accepting.store(false, Ordering::Release);
@@ -931,7 +932,7 @@ impl CoreIoHandle {
         debug!(
             pane_id = life.pane_id,
             address = life.address,
-            "detached from a core terminal another client owns"
+            "detached from a core terminal; its program keeps running"
         );
     }
 }
