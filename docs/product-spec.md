@@ -165,7 +165,7 @@ Stages:
 
 1. **Read-only mirror**: done 2026-12-11. herdr-app spaces appear as workspaces marked `⇄`, terminals attach by address, other block types are placeholders.
 2. **Writes on shared workspaces**: done 2026-12-11. Split, close, rename, swap, move and resize for panes; new, rename, move and close for tabs; rename, move and close for spaces. Panes the TUI starts there carry herdr's pane environment and herdr-app's labels. Checked by tests playing herdr-app against an isolated core (including a concurrent foreign write), by decoding 24 TUI-written documents with herdr-app's own document types, and by hand through the TUI. Not yet run against the real herdr-app.
-3. **TUI workspaces live in the document**: part A done 2026-12-11. With sharing on, every workspace is a space: `workspace create` and `worktree create/open` write a space (worktree grouping kept in the space's `herdr_tui` field), an empty document is seeded from session.json (kept terminals taken back by their `herdr.terminal` key), saved workspaces beside a document that has spaces wait for `herdr layout import`, and session.json keeps only private data plus a marked copy of the layout for when sharing is off. The API's `mirrored` flag now means "lives in the shared document"; the sidebar marker is gone. Not started: `herdr server detach` and the "Unassigned" group.
+3. **TUI workspaces live in the document**: done 2026-12-11. With sharing on, every workspace is a space: `workspace create` and `worktree create/open` write a space (worktree grouping kept in the space's `herdr_tui` field); an empty document is seeded from the saved TUI layout; if both exist nothing is merged and `herdr layout import` appends the saved workspaces once. `herdr server detach` ends the server and leaves programs running. After `herdr server stop` the next start brings every saved pane back with a fresh shell in its folder, recreating anything herdr-app pruned in between, and resumes agents once; after a detach or crash nothing is revived and a pane whose terminal is gone is removed. Unplaced live terminals appear in an "unassigned" sidebar group (`herdr terminal unplaced`) and can be placed into a tab (`herdr terminal place`). Checked by tests playing herdr-app against isolated cores and by hand from the CLI on a scratch core; not yet run against the real herdr-app, and the sidebar group has not been looked at in a real TUI.
 4. **Remote machines.** Not started.
 
 Known limits of stages 1 to 3:
@@ -175,6 +175,9 @@ Known limits of stages 1 to 3:
 - `layout.apply` (including into a new workspace), plugin panes other than popups, worktree removal and block moves are refused while the layout is shared.
 - A herdr-app stack shows as one placeholder; its terminals are not attached.
 - The validator does not check herdr-app's look fields (colors, borders, padding); the TUI never writes those.
+- A space closed in herdr-app after a `server stop` and before the next TUI start is brought back, because that cannot be told apart from herdr-app pruning dead panes.
+- The unassigned group is omitted in the collapsed, mobile and multi-machine sidebars, and leaves out terminals on other machines.
+- A terminal carrying herdr-app's `herdr.space` label, or this session's own label, appears in the group only after staying unplaced for 3 seconds.
 
 ## 7. Requirements
 
