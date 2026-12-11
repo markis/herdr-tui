@@ -1,0 +1,51 @@
+{
+  "spaces": [
+    {
+      "id": "s1", "name": "", "folder": "/tmp/project",
+      "color": "teal", "herdr_tui": {"worktree": {"key": "k"}},
+      "tabs": [
+        {
+          "id": "tb1", "name": "", "pinned": true,
+          "floating": [],
+          "root": {
+            "id": "tb1", "type": "row", "future_root_key": 1,
+            "titlebar": "none", "traffic_lights": [8.0, 8.0],
+            "options": {"compact": {"label": "Compact", "set": {}}},
+            "gap": 4, "divider": {"width": 1, "color": "border"},
+            "theme": "dark", "font_size": 13,
+            "children": [
+              {"id": "p1", "type": "block", "content": {"terminal": "t5"},
+               "size": {"weight": 0.5}, "title": "server",
+               "background": "#112233", "border": {"width": 1},
+               "radius": 4, "shadow": "sm", "padding": [2, 4],
+               "focus": {"background": "accent"}, "movable": true,
+               "floating": [{"id": "f1", "content": {"mod": "badge"},
+                             "edge": "top", "align": "end", "peek": 4}],
+               "future_node_key": {"x": 1}},
+              {"id": "c1", "type": "column", "size": {"weight": 0.5},
+               "corners": {"radius": 6},
+               "children": [
+                 {"id": "p2", "type": "block", "content": {"terminal": "t6", "future": 1},
+                  "size": {"px": 240}},
+                 {"id": "p3", "type": "block", "content": {"mod": "files", "props": {"root": "/"}}},
+                 {"id": "st1", "type": "stack", "active": "p4",
+                  "header": {"content": "tabs", "reveal": "hover"},
+                  "children": [
+                    {"id": "p4", "type": "block", "content": {"terminal": "t7"}},
+                    {"id": "p5", "type": "block", "content": {"agent": "focused"}}
+                  ]},
+                 {"id": "p6", "type": "block", "content": {"tab": "active", "pane": {"gap": 2}}},
+                 {"id": "p7", "type": "block", "hidden": true, "content": {"terminal": "t8"}}
+               ]}
+            ]
+          }
+        },
+        {"id": "tb2", "name": "logs", "root": {"id": "tb2", "type": "row", "children": [
+          {"id": "p8", "type": "block", "content": {"context": "active"}}
+        ]}}
+      ]
+    },
+    {"id": "s2", "name": "notes", "folder": "", "tabs": []}
+  ],
+  "future_top_level": {"anything": [1, 2, 3]}
+}

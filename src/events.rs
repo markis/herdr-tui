@@ -85,6 +85,12 @@ pub enum AppEvent {
     PaneProgramLost { pane_id: PaneId },
     /// herdr-core started a fresh shell in place of the pane's lost program.
     PaneProgramRestarted { pane_id: PaneId },
+    /// A version of herdr-app's layout document was read from core.
+    SharedLayoutRead {
+        layout: Box<crate::shared_layout::SharedLayout>,
+        /// Re-apply even an unchanged document, as after a reconnect.
+        force: bool,
+    },
     /// A worktree-removal runtime could not be restored normally.
     WorktreeRuntimeRestoreFailed { pane_id: PaneId, operation_id: u64 },
     /// Process detection identified an agent before its screen state was confirmed.

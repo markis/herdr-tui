@@ -959,6 +959,15 @@ resume_agents_on_restore = true
     }
 
     #[test]
+    fn core_share_layout_defaults_off_and_parses() {
+        assert!(!Config::default().core.share_layout);
+        let loaded =
+            load_live_config_from_str("[core]\nenabled = true\nshare_layout = true\n").unwrap();
+        assert!(loaded.config.core.share_layout);
+        assert!(loaded.diagnostics.is_empty());
+    }
+
+    #[test]
     fn load_live_config_warns_about_unknown_theme_names() {
         let loaded = load_live_config_from_str(
             r#"

@@ -698,6 +698,11 @@ impl StreamHandle {
         self.shared.send_chunked(kind, bytes)
     }
 
+    /// Ends this viewer's attach; the terminal and its program keep running.
+    pub(crate) fn detach(&self) -> io::Result<()> {
+        self.shared.close()
+    }
+
     pub(crate) fn resize(&self, cols: u16, rows: u16) -> io::Result<()> {
         let mut payload = [0u8; 4];
         payload[..2].copy_from_slice(&cols.to_le_bytes());

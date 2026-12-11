@@ -1594,6 +1594,15 @@ enum PaneRuntimeIo {
 }
 
 impl PaneRuntimeIo {
+    /// False for a terminal another client owns: ending the pane must not signal its program.
+    fn owns_processes(&self) -> bool {
+        match self {
+            #[cfg(unix)]
+            PaneRuntimeIo::Core(core) => !core.detach_only(),
+            _ => true,
+        }
+    }
+
     fn shutdown(&self) {
         match self {
             PaneRuntimeIo::Actor(actor) => actor.shutdown(),
@@ -1803,7 +1812,7 @@ impl Drop for PaneRuntime {
         }
         self.compression.abort();
         self.io.shutdown();
-        if !self.preserve_processes_on_drop {
+        if !self.preserve_processes_on_drop && self.io.owns_processes() {
             shutdown_pane_processes(
                 self.pane_id,
                 self.child_pid.load(Ordering::Acquire),
@@ -2355,11 +2364,13 @@ impl PaneRuntime {
         }
         self.compression.abort();
         self.io.shutdown();
-        shutdown_pane_processes(
-            self.pane_id,
-            self.child_pid.load(Ordering::Acquire),
-            self.child_wait_completed.as_deref(),
-        );
+        if self.io.owns_processes() {
+            shutdown_pane_processes(
+                self.pane_id,
+                self.child_pid.load(Ordering::Acquire),
+                self.child_wait_completed.as_deref(),
+            );
+        }
         self.preserve_processes_on_drop = true;
     }
 
@@ -4134,7 +4145,7 @@ impl PaneRuntime {
     pub(crate) fn core_terminal_key(&self) -> Option<&str> {
         match &self.io {
             #[cfg(unix)]
-            PaneRuntimeIo::Core(core) => Some(core.key()),
+            PaneRuntimeIo::Core(core) if !core.detach_only() => Some(core.key()),
             _ => None,
         }
     }

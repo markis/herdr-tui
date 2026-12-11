@@ -192,6 +192,17 @@ impl App {
             return Vec::new();
         }
 
+        if let AppEvent::SharedLayoutRead { layout, force } = ev {
+            self.apply_shared_layout(*layout, force);
+            return Vec::new();
+        }
+
+        if let AppEvent::PaneDied { pane_id, .. } = &ev {
+            if self.keep_ended_mirrored_pane(*pane_id) {
+                return Vec::new();
+            }
+        }
+
         if let AppEvent::WorktreeReadFinished(result) = ev {
             self.handle_api_worktree_read_finished(*result);
             return Vec::new();
@@ -970,6 +981,9 @@ impl App {
         use crate::api::schema::{
             ErrorBody, ErrorResponse, Method, ResponseResult, SuccessResponse,
         };
+        if let Some(message) = self.refuse_mirrored_change(&request.method) {
+            return responses::encode_error(request.id, "mirrored_layout", message);
+        }
 
         let response = match request.method {
             Method::ServerStop(_) => {
