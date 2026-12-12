@@ -1,8 +1,8 @@
 //! Stable endpoint compatibility contract for client-owned shells.
 //!
 //! The endpoint generation is intentionally independent from the private
-//! binary protocol used by same-install CLI, direct-terminal, and handoff
-//! paths. Generation 1 is the compatibility floor for Local, SSH, and Cloud
+//! binary protocol used by same-install CLI and direct-terminal paths.
+//! Generation 1 is the compatibility floor for Local, SSH, and Cloud
 //! shell endpoints and must remain available indefinitely unless retired for a
 //! security reason. New JSON fields must be optional or have serde defaults;
 //! new enum values need an `Unknown` fallback. Unknown named controls are

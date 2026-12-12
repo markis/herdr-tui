@@ -19,7 +19,7 @@ pub(super) fn command() -> Command {
                 .value_parser(["local", "server"])
                 .help("Choose local or server keybindings for remote attach"),
         )
-        .arg(flag("handoff").help("Opt into live handoff for update or remote attach"))
+        .arg(flag("handoff").help("Accepted for compatibility; live handoff was removed"))
         .arg(flag("default-config").help("Print default configuration and exit"))
         .arg(flag("skill").help("Print the agent skill file and exit"))
         .arg(
@@ -116,7 +116,7 @@ fn write_requested_help(
 fn update_command() -> Command {
     Command::new("update")
         .about("Explain how to update this source build")
-        .arg(flag("handoff").help("Accepted for compatibility; installs nothing"))
+        .arg(flag("handoff").help("Accepted for compatibility; live handoff was removed"))
 }
 
 fn status_command() -> Command {
@@ -159,7 +159,6 @@ fn channel_command() -> Command {
 fn server_command() -> Command {
     let command = Command::new("server")
         .about("Run or control the headless server")
-        .subcommand(super::server::live_handoff_command())
         .subcommand(Command::new("stop").about("Stop the running server"))
         .subcommand(
             Command::new("detach")

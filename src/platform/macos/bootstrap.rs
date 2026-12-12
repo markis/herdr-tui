@@ -21,21 +21,15 @@ unsafe extern "C" {
 }
 
 pub(crate) fn configure_server_daemon_context(command: &mut Command) {
-    // Handoff inherits the source context, including intentionally direct launches.
-    // Older replacements also cannot consume this marker and would leak it.
-    if command.get_args().any(|arg| arg == "--handoff-import") {
-        command.env_remove(SERVER_CONTEXT_ENV);
-    } else {
-        command.env(SERVER_CONTEXT_ENV, USER_CONTEXT);
-    }
+    command.env(SERVER_CONTEXT_ENV, USER_CONTEXT);
 }
 
 /// Called after exec, before logging, worker threads, or pane creation.
-pub(crate) fn prepare_server_process(handoff_import: bool) -> io::Result<bool> {
+pub(crate) fn prepare_server_process() -> io::Result<bool> {
     let requested = std::env::var_os(SERVER_CONTEXT_ENV);
     // This is a one-shot launch request, not environment for panes or plugins.
     std::env::remove_var(SERVER_CONTEXT_ENV);
-    if !needs_user_context(requested.as_deref(), handoff_import) {
+    if !needs_user_context(requested.as_deref()) {
         return Ok(false);
     }
     let api = BootstrapApi::load()?;
@@ -43,10 +37,8 @@ pub(crate) fn prepare_server_process(handoff_import: bool) -> io::Result<bool> {
     Ok(true)
 }
 
-fn needs_user_context(requested: Option<&OsStr>, handoff_import: bool) -> bool {
-    // A replacement must preserve its source's policy, not silently rehome a
-    // direct server. Fixed sources already pass on the durable context by fork.
-    !handoff_import && requested == Some(OsStr::new(USER_CONTEXT))
+fn needs_user_context(requested: Option<&OsStr>) -> bool {
+    requested == Some(OsStr::new(USER_CONTEXT))
 }
 
 struct BootstrapApi {
@@ -274,23 +266,10 @@ mod tests {
     }
 
     #[test]
-    fn direct_and_handoff_servers_keep_inherited_context() {
-        assert!(!needs_user_context(None, false));
-        assert!(!needs_user_context(Some(OsStr::new("unknown")), false));
-        assert!(needs_user_context(Some(OsStr::new(USER_CONTEXT)), false));
-        assert!(!needs_user_context(None, true));
-        assert!(!needs_user_context(Some(OsStr::new(USER_CONTEXT)), true));
-    }
-
-    #[test]
-    fn handoff_commands_remove_even_an_inherited_launch_marker() {
-        let mut command = Command::new("herdr");
-        command.args(["server", "--handoff-import", "socket", "token"]);
-        command.env(SERVER_CONTEXT_ENV, USER_CONTEXT);
-        crate::platform::detach_server_daemon_command(&mut command);
-        assert!(command
-            .get_envs()
-            .any(|(key, value)| key == SERVER_CONTEXT_ENV && value.is_none()));
+    fn direct_servers_keep_inherited_context() {
+        assert!(!needs_user_context(None));
+        assert!(!needs_user_context(Some(OsStr::new("unknown"))));
+        assert!(needs_user_context(Some(OsStr::new(USER_CONTEXT))));
     }
 
     #[test]

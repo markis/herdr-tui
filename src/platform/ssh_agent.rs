@@ -97,7 +97,7 @@ impl SshAgentRegistry {
         let inherited = inherited.filter(|path| !path.as_os_str().is_empty());
         let managed = inherited.is_some()
             || fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_symlink());
-        // A handoff keeps existing pane environments, including this stable pathname.
+        // A restarted server keeps existing pane environments, including this stable pathname.
         let fallback = fs::read_link(&path)
             .ok()
             .filter(|target| target != &path && usable_socket(target))

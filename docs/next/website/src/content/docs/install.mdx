@@ -145,15 +145,9 @@ By default, `herdr update` installs the new binary and leaves endpoint-generatio
 
 When it finishes, `herdr update` lists any running server still on the old version with the command that restarts it, and your saved SSH machines, which run their own Herdr. Run `herdr update` on each machine to update it too.
 
-To opt into experimental live server handoff for supported running sessions, run:
+Live server handoff was removed. `herdr update --handoff` still runs, ignores the flag, and prints a notice. On the herdr-core backend a restarted server takes its panes back by itself; `herdr server detach` ends a server while its programs keep running.
 
-```bash
-herdr update --handoff
-```
-
-When both servers support agent-status transfer, live handoff preserves hook-reported agent status until the next report arrives. Handoff from an older server can temporarily show a running agent as idle.
-
-Live handoff does not apply to Homebrew, mise, or Nix package-manager updates. For those installs, update with the package manager, then run Herdr again to reconnect with the updated client. The compatible old server keeps running. Restart it later with `herdr server stop` or `herdr session stop <name>` only when you want server-side changes from the new release.
+Homebrew, mise, and Nix installs update through their package managers. For those installs, update with the package manager, then run Herdr again to reconnect with the updated client. The compatible old server keeps running. Restart it later with `herdr server stop` or `herdr session stop <name>` only when you want server-side changes from the new release.
 
 ## Requirements
 

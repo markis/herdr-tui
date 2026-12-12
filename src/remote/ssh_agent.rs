@@ -43,7 +43,7 @@ impl Registration {
                         stream = None;
                     }
                 } else {
-                    // Retry both initial API readiness and connections lost during handoff.
+                    // Retry both initial API readiness and connections lost when the server restarts.
                     match connect(&path, &socket_path) {
                         Ok(None) => break,
                         result => stream = result.ok().flatten(),

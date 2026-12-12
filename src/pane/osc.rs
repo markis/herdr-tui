@@ -560,11 +560,6 @@ impl AgentOscStateTracker {
         self.terminal_title.as_deref()
     }
 
-    #[cfg(unix)]
-    pub(super) fn seed_terminal_title(&mut self, title: Option<String>) {
-        self.terminal_title = title;
-    }
-
     /// Returns the latest retained OSC title, or `""` if none has been seen or
     /// the last title was an empty clear.
     #[allow(dead_code)] // used by terminal.rs; full call chain wired in Stage C
@@ -1110,17 +1105,6 @@ mod tests {
 
         assert_eq!(tracker.latest_title(), "");
         assert_eq!(tracker.terminal_title(), Some("✳ 修复🙂标题"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn handoff_seed_does_not_restore_agent_detection_evidence() {
-        let mut tracker = AgentOscStateTracker::default();
-
-        tracker.seed_terminal_title(Some("✳ restored title".into()));
-
-        assert_eq!(tracker.terminal_title(), Some("✳ restored title"));
-        assert_eq!(tracker.latest_title(), "");
     }
 
     #[test]

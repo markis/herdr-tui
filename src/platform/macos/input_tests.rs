@@ -118,7 +118,6 @@ async fn canonical_api_rejection_writes_nothing_and_allows_same_name_retry() {
         let handle = PtyIoActor::spawn(PtyIoActorConfig {
             pane_id: 1,
             master_fd: master,
-            initially_quiesced: false,
             on_read: Box::new(|_| PtyReadResult::empty()),
             on_reader_exit: None,
         })
@@ -200,7 +199,6 @@ async fn input_admission_does_not_wait_for_actor_and_raw_input_stays_intact() {
     let handle = PtyIoActor::spawn(PtyIoActorConfig {
         pane_id: 1,
         master_fd: master,
-        initially_quiesced: false,
         on_read: Box::new(move |_| {
             if let Some((entered, resume)) = barrier.take() {
                 let _ = entered.send(());
@@ -270,7 +268,6 @@ fn canonical_multiline_submission_preserves_each_line() {
         let handle = PtyIoActor::spawn(PtyIoActorConfig {
             pane_id: 1,
             master_fd: master,
-            initially_quiesced: false,
             on_read: Box::new(|_| PtyReadResult::empty()),
             on_reader_exit: None,
         })

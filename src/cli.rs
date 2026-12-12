@@ -243,7 +243,7 @@ fn channel_set(args: &[String]) -> std::io::Result<i32> {
     }
 
     crate::platform::end_cli_output();
-    if let Err(err) = crate::update::self_update(crate::update::SelfUpdateOptions::default()) {
+    if let Err(err) = crate::update::self_update() {
         eprintln!("update failed: {err}");
         eprintln!("Run `herdr update` to retry.");
         return Ok(1);

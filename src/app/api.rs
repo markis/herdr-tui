@@ -985,9 +985,7 @@ impl App {
         request: crate::api::schema::Request,
     ) -> String {
         self.sync_pending_terminal_titles();
-        use crate::api::schema::{
-            ErrorBody, ErrorResponse, Method, ResponseResult, SuccessResponse,
-        };
+        use crate::api::schema::{Method, ResponseResult, SuccessResponse};
         if let Some(response) = self.handle_shared_layout_change(&request.id, &request.method) {
             return response;
         }
@@ -1008,14 +1006,11 @@ impl App {
                 );
             }
             Method::ServerLiveHandoff(_) => {
-                let response = ErrorResponse {
-                    id: request.id,
-                    error: ErrorBody {
-                        code: "unsupported_in_app_mode".into(),
-                        message: "live handoff is only supported by the headless server".into(),
-                    },
-                };
-                return serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string());
+                return responses::encode_error(
+                    request.id,
+                    crate::api::LIVE_HANDOFF_UNSUPPORTED,
+                    crate::api::LIVE_HANDOFF_UNSUPPORTED_MESSAGE,
+                );
             }
             Method::ServerDetach(_) => {
                 let (code, message) = match crate::api::detach_supported() {
@@ -1657,15 +1652,6 @@ mod tests {
             .attached_terminal_id
             .clone();
         let (runtime, _rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
-        #[cfg(unix)]
-        let (runtime, _detection_events) = {
-            let mut runtime = runtime;
-            runtime.test_process_pty_bytes(b"shell prompt");
-            let events = runtime.test_start_basic_detection();
-            runtime.test_wait_for_detection_reads(1).await;
-            (runtime, events)
-        };
-        #[cfg(not(unix))]
         let reset_notify = runtime.agent_detection_reset_notify_for_test();
         app.terminal_runtimes.insert(terminal_id.clone(), runtime);
 
@@ -1682,13 +1668,6 @@ mod tests {
             .unwrap()
             .is_empty());
 
-        #[cfg(unix)]
-        app.terminal_runtimes
-            .get(&terminal_id)
-            .unwrap()
-            .test_wait_for_detection_reads(2)
-            .await;
-        #[cfg(not(unix))]
         tokio::time::timeout(
             std::time::Duration::from_millis(50),
             reset_notify.notified(),

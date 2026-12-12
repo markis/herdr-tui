@@ -372,6 +372,29 @@ fn removed_wait_and_agent_send_commands_are_rejected() {
 }
 
 #[test]
+fn update_handoff_flag_prints_one_removed_notice_and_is_otherwise_ignored() {
+    let base = unique_test_dir();
+    fs::create_dir_all(&base).unwrap();
+    let socket_path = base.join("herdr.sock");
+
+    let plain = run_cli(&socket_path, &["update"]);
+    let handoff = run_cli(&socket_path, &["update", "--handoff"]);
+
+    assert_eq!(handoff.status.code(), plain.status.code());
+    let plain_stderr = String::from_utf8_lossy(&plain.stderr);
+    let handoff_stderr = String::from_utf8_lossy(&handoff.stderr);
+    let (notice, rest) = handoff_stderr
+        .split_once('\n')
+        .expect("notice line before the update output");
+    assert!(notice.contains("live handoff was removed"), "{notice}");
+    assert!(notice.contains("herdr-core"), "{notice}");
+    assert!(notice.contains("herdr server detach"), "{notice}");
+    assert_eq!(rest, plain_stderr);
+    assert!(!plain_stderr.contains("handoff"), "{plain_stderr}");
+    cleanup_test_base(&base);
+}
+
+#[test]
 fn agent_cli_rejects_invalid_wait_and_rename_grammar_locally() {
     for args in [
         &["agent", "wait", "reviewer", "--until", "finished"][..],
@@ -443,10 +466,6 @@ fn completion_command_prints_zsh_script_without_session_startup() {
     assert!(
         !stdout.contains("--direction=[]"),
         "zsh completions should not suggest equals-style direction values: {stdout}"
-    );
-    assert!(
-        !stdout.contains("live-handoff"),
-        "internal server handoff command should not be completed: {stdout}"
     );
 }
 

@@ -625,9 +625,14 @@ fn machine_setup_new_install_old_server_approval_stops_then_starts_without_insta
 }
 
 #[test]
-fn machine_setup_explicit_remote_handoff_remains_available_but_restart_fallback_defaults_to_no() {
+fn machine_setup_remote_handoff_flag_prints_notice_and_restart_defaults_to_no() {
     let result = setup("new", "\n", true);
-    assert_eq!(result.actions, "handoff\n", "{}", result.output);
+    assert!(result.actions.is_empty(), "{}", result.output);
+    assert!(
+        result.output.contains("live handoff was removed"),
+        "{}",
+        result.output
+    );
     assert!(
         result
             .output

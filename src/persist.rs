@@ -15,7 +15,6 @@ pub use self::restore::restore;
 pub(crate) use self::restore::restore_pane_private_fields;
 pub(crate) use self::restore::restored_worktree_space_membership;
 #[cfg(unix)]
-pub use self::restore::{handoff_pane_aliases, restore_handoff};
 pub use self::snapshot::{
     capture, capture_history, capture_shared, DirectionSnapshot, LayoutSnapshot, PaneSnapshot,
     SessionHistorySnapshot, SessionSnapshot, SharedLayoutSnapshot, SharedPaneSnapshot,

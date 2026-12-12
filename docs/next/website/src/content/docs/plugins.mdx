@@ -247,8 +247,8 @@ failures but does not install missing toolchains.
 ## Startup hooks
 
 `[[startup]]` commands run once for each enabled plugin after Herdr restores the
-session and its API socket is ready. They run again when a new server takes over
-during live handoff, but not when a client attaches, config reloads, or a plugin
+session and its API socket is ready. They run again when the server restarts,
+but not when a client attaches, config reloads, or a plugin
 is linked or enabled. Herdr starts them asynchronously and records their
 completion in the normal plugin command log. A startup failure does not stop the
 server.

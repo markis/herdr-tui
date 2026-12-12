@@ -127,4 +127,4 @@ The client and server negotiate compatibility rather than requiring identical ve
 
 Updating a compatible client does not replace the running remote server or stop its agents. When you need new server-side behavior, update that server explicitly. Normal replacement asks before stopping the server and its pane processes.
 
-Live handoff is experimental and opt-in. For a supported server that needs replacement during standalone setup, you can explicitly add `--handoff` to `herdr --remote`; it is not needed for normal connections or authentication fixes. See [Update](/docs/install/#update) for restart and handoff choices, and [Session state and restore](/docs/session-state/) for what survives each operation.
+Live handoff was removed; `herdr --remote <host> --handoff` ignores the flag and prints a notice. See [Update](/docs/install/#update) for restart choices, and [Session state and restore](/docs/session-state/) for what survives each operation.

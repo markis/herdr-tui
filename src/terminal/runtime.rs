@@ -22,73 +22,8 @@ impl TerminalRuntime {
     }
 
     #[cfg(unix)]
-    pub fn duplicate_handoff_fd(&self) -> std::io::Result<std::os::fd::RawFd> {
-        self.0.duplicate_handoff_fd()
-    }
-
-    #[cfg(unix)]
     pub fn detach_from_core(self) {
         self.0.detach_from_core()
-    }
-
-    #[cfg(unix)]
-    pub fn preserve_for_handoff(self) {
-        self.0.preserve_for_handoff()
-    }
-
-    #[cfg(unix)]
-    pub fn assume_handoff_ownership(&mut self) {
-        self.0.assume_handoff_ownership();
-    }
-
-    #[cfg(unix)]
-    pub fn set_handoff_reader_paused(&self, paused: bool) {
-        self.0.set_handoff_reader_paused(paused);
-    }
-
-    #[cfg(unix)]
-    pub fn pause_handoff_reader(&self, timeout: std::time::Duration) -> std::io::Result<()> {
-        self.0.pause_handoff_reader(timeout)
-    }
-
-    #[cfg(unix)]
-    pub fn handoff_runtime_state(
-        &self,
-        pane_id: u32,
-    ) -> crate::handoff_runtime::HandoffRuntimeState {
-        self.0.handoff_runtime_state(pane_id)
-    }
-
-    #[cfg(unix)]
-    pub(crate) fn latest_program_status_report(&self) -> Option<crate::pane::ProgramStatusReport> {
-        self.0.latest_program_status_report()
-    }
-
-    #[cfg(unix)]
-    pub fn handoff_history_ansi(&self) -> Option<String> {
-        self.0.handoff_history_ansi()
-    }
-
-    #[cfg(unix)]
-    pub fn from_handoff_fd(
-        import: crate::handoff_runtime::ImportedHandoffRuntime,
-        scrollback_limit_bytes: usize,
-        host_terminal_theme: crate::terminal_theme::TerminalTheme,
-        host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
-        events: mpsc::Sender<AppEvent>,
-        render_notify: Arc<Notify>,
-        render_dirty: Arc<RenderSignal>,
-    ) -> std::io::Result<Self> {
-        crate::pane::PaneRuntime::from_handoff_fd(
-            import,
-            scrollback_limit_bytes,
-            host_terminal_theme,
-            host_terminal_appearance,
-            events,
-            render_notify,
-            render_dirty,
-        )
-        .map(Self)
     }
 
     // Wrapper mirrors pane runtime construction arguments.
@@ -311,11 +246,6 @@ impl TerminalRuntime {
 
     pub fn resize(&self, rows: u16, cols: u16, cell_width_px: u32, cell_height_px: u32) {
         self.0.resize(rows, cols, cell_width_px, cell_height_px);
-    }
-
-    #[cfg(unix)]
-    pub fn nudge_child_redraw_after_handoff(&self) {
-        self.0.nudge_child_redraw_after_handoff();
     }
 
     pub fn scroll_up(&self, lines: usize) {
@@ -673,16 +603,6 @@ impl TerminalRuntime {
 
 #[cfg(test)]
 impl TerminalRuntime {
-    #[cfg(unix)]
-    pub(crate) fn test_start_basic_detection(&mut self) -> mpsc::Receiver<crate::events::AppEvent> {
-        self.0.test_start_basic_detection()
-    }
-
-    #[cfg(unix)]
-    pub(crate) async fn test_wait_for_detection_reads(&self, expected: usize) {
-        self.0.test_wait_for_detection_reads(expected).await;
-    }
-
     pub(crate) fn test_scroll_metrics_reads(&self) -> usize {
         self.0.test_scroll_metrics_reads()
     }

@@ -166,7 +166,7 @@ impl App {
     /// Lets go of every core terminal without killing it, so the next server re-adopts it.
     pub(crate) fn detach_core_terminals(&mut self) {
         #[cfg(unix)]
-        for (_, runtime) in self.terminal_runtimes.drain_for_handoff() {
+        for (_, runtime) in self.terminal_runtimes.drain() {
             runtime.detach_from_core();
         }
     }

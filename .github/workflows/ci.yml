@@ -59,7 +59,7 @@ jobs:
             nextest_filter: all()
           - os: macos-latest
             kind: unix
-            nextest_filter: not binary(live_handoff)
+            nextest_filter: all()
           - os: windows-2022
             kind: windows
     runs-on: ${{ matrix.os }}

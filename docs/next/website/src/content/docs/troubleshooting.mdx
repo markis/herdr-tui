@@ -68,7 +68,7 @@ herdr server stop
 herdr
 ```
 
-Stopping a server exits its pane processes. Named sessions use `herdr session stop <name>`. See [Install Herdr](/docs/install/#update) for updater, package-manager, and live-handoff behavior.
+Stopping a server exits its pane processes. Named sessions use `herdr session stop <name>`. See [Install Herdr](/docs/install/#update) for updater and package-manager behavior. Live handoff was removed; to end a server while its programs keep running on the herdr-core backend, use `herdr server detach`.
 
 ## Keychain-backed tools fail inside Herdr on macOS
 

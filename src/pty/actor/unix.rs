@@ -1,7 +1,7 @@
 use std::{
     collections::VecDeque,
     io::{Read, Write},
-    os::fd::{AsRawFd, OwnedFd, RawFd},
+    os::fd::{AsRawFd, OwnedFd},
     sync::{mpsc as std_mpsc, Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -17,14 +17,6 @@ use crate::pty::fd;
 // normal responsiveness.
 const ACTOR_IDLE_POLL_MS: i32 = 1000;
 const ACTOR_COMMAND_BUFFER: usize = 1024;
-const HANDOFF_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ActorState {
-    Running,
-    Quiesced,
-    Released,
-}
 
 pub(crate) struct PtyReadResult {
     pub terminal_responses: Vec<Bytes>,
@@ -59,14 +51,12 @@ struct PtyResizeRequest {
 #[derive(Default)]
 struct SharedPtyControls {
     resize: Option<PtyResizeRequest>,
-    nudge: Option<PtyResize>,
     terminal_responses: Vec<Bytes>,
 }
 
 pub(crate) struct PtyIoActorConfig {
     pub pane_id: u32,
     pub master_fd: OwnedFd,
-    pub initially_quiesced: bool,
     pub on_read: ReadCallback,
     pub on_reader_exit: Option<ReaderExitCallback>,
 }
@@ -82,11 +72,7 @@ enum PtyIoDataCommand {
 }
 
 enum PtyIoControlCommand {
-    BeginHandoff(std_mpsc::Sender<std::io::Result<()>>),
-    DuplicateForHandoff(std_mpsc::Sender<std::io::Result<RawFd>>),
     ForegroundProcessGroup(std_mpsc::Sender<Option<u32>>),
-    RollbackHandoff(std_mpsc::Sender<std::io::Result<()>>),
-    ReleaseAfterCommit(std_mpsc::Sender<std::io::Result<()>>),
     Shutdown,
 }
 
@@ -225,85 +211,6 @@ impl PtyIoActorHandle {
         self.wake_actor();
     }
 
-    pub(crate) fn nudge_child_redraw_after_handoff(
-        &self,
-        rows: u16,
-        cols: u16,
-        cell_width_px: u32,
-        cell_height_px: u32,
-    ) {
-        {
-            let mut controls = self
-                .controls
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            controls.nudge = Some(PtyResize {
-                rows,
-                cols,
-                cell_width_px,
-                cell_height_px,
-            });
-        }
-        self.wake_actor();
-    }
-
-    pub(crate) fn begin_handoff(&self, timeout: Duration) -> std::io::Result<()> {
-        let (reply_tx, reply_rx) = std_mpsc::channel();
-        {
-            let mut user_writes = self
-                .user_writes
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !user_writes.accepting {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::WouldBlock,
-                    "PTY handoff is already in progress",
-                ));
-            }
-            user_writes.accepting = false;
-            if self
-                .control_tx
-                .send(PtyIoControlCommand::BeginHandoff(reply_tx))
-                .is_err()
-            {
-                user_writes.accepting = true;
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "pty actor closed",
-                ));
-            }
-            self.wake_actor();
-        }
-        match reply_rx.recv_timeout(timeout) {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(err)) => {
-                let _ = self.rollback_handoff();
-                Err(err)
-            }
-            Err(_) => {
-                let _ = self.rollback_handoff();
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "timed out waiting for PTY actor to quiesce",
-                ))
-            }
-        }
-    }
-
-    pub(crate) fn duplicate_for_handoff(&self) -> std::io::Result<RawFd> {
-        let (reply_tx, reply_rx) = std_mpsc::channel();
-        self.control_tx
-            .send(PtyIoControlCommand::DuplicateForHandoff(reply_tx))
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pty actor closed"))?;
-        self.wake_actor();
-        reply_rx.recv_timeout(Duration::from_secs(1)).map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "timed out waiting for PTY handoff duplicate",
-            )
-        })?
-    }
-
     pub(crate) fn foreground_process_group_id(&self) -> Option<u32> {
         let (reply_tx, reply_rx) = std_mpsc::channel();
         self.control_tx
@@ -311,49 +218,6 @@ impl PtyIoActorHandle {
             .ok()?;
         self.wake_actor();
         reply_rx.recv_timeout(Duration::from_secs(1)).ok()?
-    }
-
-    pub(crate) fn rollback_handoff(&self) -> std::io::Result<()> {
-        let (reply_tx, reply_rx) = std_mpsc::channel();
-        self.control_tx
-            .send(PtyIoControlCommand::RollbackHandoff(reply_tx))
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pty actor closed"))?;
-        self.wake_actor();
-        let result = reply_rx.recv_timeout(Duration::from_secs(1)).map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "timed out waiting for PTY handoff rollback",
-            )
-        })?;
-        if result.is_ok() {
-            let mut user_writes = self
-                .user_writes
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            user_writes.accepting = true;
-        }
-        result
-    }
-
-    pub(crate) fn release_after_commit(&self) -> std::io::Result<()> {
-        {
-            let mut user_writes = self
-                .user_writes
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            user_writes.accepting = false;
-        }
-        let (reply_tx, reply_rx) = std_mpsc::channel();
-        self.control_tx
-            .send(PtyIoControlCommand::ReleaseAfterCommit(reply_tx))
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pty actor closed"))?;
-        self.wake_actor();
-        reply_rx.recv_timeout(Duration::from_secs(1)).map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "timed out waiting for PTY actor release",
-            )
-        })?
     }
 
     pub(crate) fn shutdown(&self) {
@@ -393,9 +257,7 @@ impl PtyIoActor {
         let (data_tx, data_rx) = mpsc::channel(ACTOR_COMMAND_BUFFER);
         let (control_tx, control_rx) = std_mpsc::channel();
         let wake_pipe = fd::create_wake_pipe()?;
-        let user_writes = Arc::new(Mutex::new(UserWriteGate {
-            accepting: !config.initially_quiesced,
-        }));
+        let user_writes = Arc::new(Mutex::new(UserWriteGate { accepting: true }));
         let controls = Arc::new(Mutex::new(SharedPtyControls::default()));
         let response_order = Arc::new(Mutex::new(()));
         let file = Arc::new(std::fs::File::from(config.master_fd));
@@ -414,15 +276,9 @@ impl PtyIoActor {
             file,
             data_rx,
             control_rx,
-            state: if config.initially_quiesced {
-                ActorState::Quiesced
-            } else {
-                ActorState::Running
-            },
             pending_writes: VecDeque::new(),
             current_write_offset: 0,
             active_submission: None,
-            pending_handoff: None,
             wake_read_fd: wake_pipe.read_fd,
             controls,
             response_order,
@@ -452,11 +308,9 @@ struct PtyIoActorRunner {
     file: Arc<std::fs::File>,
     data_rx: mpsc::Receiver<PtyIoDataCommand>,
     control_rx: std_mpsc::Receiver<PtyIoControlCommand>,
-    state: ActorState,
     pending_writes: VecDeque<PendingWrite>,
     current_write_offset: usize,
     active_submission: Option<ActiveSubmission>,
-    pending_handoff: Option<std_mpsc::Sender<std::io::Result<()>>>,
     wake_read_fd: OwnedFd,
     controls: Arc<Mutex<SharedPtyControls>>,
     response_order: Arc<Mutex<()>>,
@@ -513,7 +367,7 @@ impl PtyIoActorRunner {
         let mut should_exit = false;
         while !should_exit {
             should_exit = self.drain_commands();
-            if should_exit || self.state == ActorState::Released {
+            if should_exit {
                 break;
             }
 
@@ -530,9 +384,6 @@ impl PtyIoActorRunner {
                 }
             }
             self.schedule_submission_enter();
-            if self.active_submission.is_none() && self.pending_handoff.is_some() {
-                continue;
-            }
 
             if let Some(poll_observer) = &self.poll_observer {
                 let _ = poll_observer.send(());
@@ -541,7 +392,7 @@ impl PtyIoActorRunner {
             match fd::poll_pty_and_wake(
                 self.file.as_raw_fd(),
                 self.wake_read_fd.as_raw_fd(),
-                self.state == ActorState::Running,
+                true,
                 !self.pending_writes.is_empty(),
                 self.poll_timeout_ms(),
             ) {
@@ -553,10 +404,7 @@ impl PtyIoActorRunner {
                         }
                         continue;
                     }
-                    if self.state == ActorState::Running
-                        && readiness.pty_read_ready
-                        && !self.read_once()
-                    {
+                    if readiness.pty_read_ready && !self.read_once() {
                         break;
                     }
                     if readiness.pty_write_ready && !self.pending_writes.is_empty() {
@@ -589,10 +437,6 @@ impl PtyIoActorRunner {
             return true;
         }
         if self.active_submission.is_some() {
-            return false;
-        }
-        if let Some(reply) = self.pending_handoff.take() {
-            self.defer_or_begin_handoff(reply);
             return false;
         }
         self.drain_data_commands()
@@ -643,36 +487,25 @@ impl PtyIoActorRunner {
 
     fn handle_data_command(&mut self, command: PtyIoDataCommand) -> bool {
         match command {
-            PtyIoDataCommand::WriteUserInput(bytes) => {
-                if self.state == ActorState::Running {
-                    self.enqueue_write(bytes);
-                }
-            }
+            PtyIoDataCommand::WriteUserInput(bytes) => self.enqueue_write(bytes),
             PtyIoDataCommand::SubmitUserInput {
                 text,
                 enter,
                 delay,
                 reply,
             } => {
-                if self.state == ActorState::Running {
-                    let phase = if text.is_empty() {
-                        SubmissionPhase::WaitingUntil(Instant::now() + delay)
-                    } else {
-                        self.enqueue_submission_write(text, SubmissionBoundary::Text);
-                        SubmissionPhase::WritingText
-                    };
-                    self.active_submission = Some(ActiveSubmission {
-                        enter,
-                        delay,
-                        phase,
-                        reply,
-                    });
+                let phase = if text.is_empty() {
+                    SubmissionPhase::WaitingUntil(Instant::now() + delay)
                 } else {
-                    let _ = reply.send(Err(std::io::Error::new(
-                        std::io::ErrorKind::BrokenPipe,
-                        "pty actor is not accepting input",
-                    )));
-                }
+                    self.enqueue_submission_write(text, SubmissionBoundary::Text);
+                    SubmissionPhase::WritingText
+                };
+                self.active_submission = Some(ActiveSubmission {
+                    enter,
+                    delay,
+                    phase,
+                    reply,
+                });
             }
         }
         false
@@ -680,142 +513,30 @@ impl PtyIoActorRunner {
 
     fn handle_control_command(&mut self, command: PtyIoControlCommand) -> bool {
         match command {
-            PtyIoControlCommand::BeginHandoff(reply) => {
-                self.defer_or_begin_handoff(reply);
-            }
-            PtyIoControlCommand::DuplicateForHandoff(reply) => {
-                let result = if self.state == ActorState::Quiesced {
-                    fd::duplicate_cloexec_fd(self.file.as_raw_fd())
-                } else {
-                    Err(std::io::Error::other(
-                        "PTY actor must be quiesced before handoff duplication",
-                    ))
-                };
-                let _ = reply.send(result);
-            }
             PtyIoControlCommand::ForegroundProcessGroup(reply) => {
                 let result =
                     crate::platform::foreground_process_group_id_for_tty_fd(self.file.as_raw_fd());
                 let _ = reply.send(result);
-            }
-            PtyIoControlCommand::RollbackHandoff(reply) => {
-                self.pending_handoff.take();
-                let result = if self.state == ActorState::Released {
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::BrokenPipe,
-                        "PTY actor was released before handoff rollback",
-                    ))
-                } else {
-                    self.state = ActorState::Running;
-                    Ok(())
-                };
-                let _ = reply.send(result);
-            }
-            PtyIoControlCommand::ReleaseAfterCommit(reply) => {
-                self.state = ActorState::Released;
-                self.pending_writes.clear();
-                let _ = reply.send(Ok(()));
-                return true;
             }
             PtyIoControlCommand::Shutdown => return true,
         }
         false
     }
 
-    fn defer_or_begin_handoff(&mut self, reply: std_mpsc::Sender<std::io::Result<()>>) {
-        if self.active_submission.is_none() {
-            self.drain_pre_quiesce_commands();
-        }
-        if self.active_submission.is_some() {
-            self.pending_handoff = Some(reply);
-        } else {
-            let result = self.begin_handoff();
-            let _ = reply.send(result);
-        }
-    }
-
-    fn begin_handoff(&mut self) -> std::io::Result<()> {
-        self.drain_pre_quiesce_commands();
-        if self.active_submission.is_some() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                "PTY input submission is still in progress",
-            ));
-        }
-        self.apply_pending_controls();
-        if self.state == ActorState::Released {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "PTY actor was released before handoff quiesce",
-            ));
-        }
-        let deadline = Instant::now() + HANDOFF_DRAIN_TIMEOUT;
-        let _ = self.flush_pending_writes_once()?;
-        while !self.pending_writes.is_empty() {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "timed out draining PTY writes before handoff",
-                ));
-            }
-            let timeout_ms = remaining.as_millis().min(i32::MAX as u128) as i32;
-            let readiness = fd::poll_pty_and_wake(
-                self.file.as_raw_fd(),
-                self.wake_read_fd.as_raw_fd(),
-                true,
-                true,
-                timeout_ms,
-            )?;
-            if readiness.wake_ready {
-                fd::drain_wake_fd(self.wake_read_fd.as_raw_fd())?;
-            }
-            if readiness.pty_read_ready && !self.read_once() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "PTY closed while draining writes before handoff",
-                ));
-            }
-            if readiness.pty_write_ready {
-                let _ = self.flush_pending_writes_once()?;
-            }
-        }
-        self.state = ActorState::Quiesced;
-        Ok(())
-    }
-
-    fn drain_pre_quiesce_commands(&mut self) {
-        while let Ok(command) = self.data_rx.try_recv() {
-            if self.handle_data_command(command) {
-                break;
-            }
-            if self.active_submission.is_some() {
-                break;
-            }
-        }
-    }
-
     fn apply_pending_controls(&mut self) {
-        let (resize, nudge, terminal_responses) = {
+        let (resize, terminal_responses) = {
             let mut controls = self
                 .controls
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             (
                 controls.resize.take(),
-                controls.nudge.take(),
                 std::mem::take(&mut controls.terminal_responses),
             )
         };
-        if self.state == ActorState::Released {
-            return;
-        }
         if let Some(request) = resize {
             self.resize(request.resize);
             self.enqueue_terminal_responses(request.terminal_responses);
-        }
-        if let Some(nudge) = nudge {
-            self.nudge(nudge);
         }
         self.enqueue_terminal_responses(terminal_responses);
     }
@@ -856,9 +577,6 @@ impl PtyIoActorRunner {
     }
 
     fn enqueue_terminal_responses(&mut self, terminal_responses: Vec<Bytes>) {
-        if self.state == ActorState::Released {
-            return;
-        }
         for bytes in terminal_responses {
             self.enqueue_write(bytes);
         }
@@ -980,52 +698,6 @@ impl PtyIoActorRunner {
         ));
     }
 
-    fn nudge(&mut self, resize: PtyResize) {
-        if self.state == ActorState::Released {
-            return;
-        }
-        let nudge = if resize.rows > 2 {
-            (
-                resize.rows - 1,
-                resize.cols,
-                resize.cell_width_px,
-                resize.cell_height_px,
-            )
-        } else {
-            (
-                resize.rows,
-                resize.cols.saturating_sub(1).max(4),
-                resize.cell_width_px,
-                resize.cell_height_px,
-            )
-        };
-        if nudge
-            == (
-                resize.rows,
-                resize.cols,
-                resize.cell_width_px,
-                resize.cell_height_px,
-            )
-        {
-            return;
-        }
-        self.log_resize_result(fd::resize_pty_fd(
-            self.file.as_raw_fd(),
-            nudge.0,
-            nudge.1,
-            nudge.2,
-            nudge.3,
-        ));
-        std::thread::sleep(Duration::from_millis(30));
-        self.log_resize_result(fd::resize_pty_fd(
-            self.file.as_raw_fd(),
-            resize.rows,
-            resize.cols,
-            resize.cell_width_px,
-            resize.cell_height_px,
-        ));
-    }
-
     fn log_resize_result(&self, result: std::io::Result<()>) {
         if let Err(err) = result {
             debug!(pane = self.pane_id, err = %err, "PTY resize failed");
@@ -1055,14 +727,11 @@ mod tests {
         (pipe.writer, pipe.read_fd)
     }
 
-    fn actor_with_socket_pair(
-        initially_quiesced: bool,
-    ) -> (PtyIoActorHandle, UnixStream, std_mpsc::Receiver<Bytes>) {
-        actor_with_socket_pair_and_poll_observer(initially_quiesced, None)
+    fn actor_with_socket_pair() -> (PtyIoActorHandle, UnixStream, std_mpsc::Receiver<Bytes>) {
+        actor_with_socket_pair_and_poll_observer(None)
     }
 
     fn actor_with_socket_pair_and_poll_observer(
-        initially_quiesced: bool,
         poll_observer: Option<std_mpsc::Sender<()>>,
     ) -> (PtyIoActorHandle, UnixStream, std_mpsc::Receiver<Bytes>) {
         let (actor_socket, peer) = UnixStream::pair().expect("socket pair");
@@ -1076,7 +745,6 @@ mod tests {
         let config = PtyIoActorConfig {
             pane_id: 1,
             master_fd: owned,
-            initially_quiesced,
             on_read: Box::new(move |bytes| {
                 read_tx
                     .send(Bytes::copy_from_slice(bytes))
@@ -1108,11 +776,9 @@ mod tests {
             file: Arc::new(std::fs::File::from(owned)),
             data_rx,
             control_rx,
-            state: ActorState::Running,
             pending_writes: VecDeque::new(),
             current_write_offset: 0,
             active_submission: None,
-            pending_handoff: None,
             wake_read_fd: wake_pipe.read_fd,
             controls: Arc::new(Mutex::new(SharedPtyControls::default())),
             response_order: Arc::new(Mutex::new(())),
@@ -1150,7 +816,7 @@ mod tests {
 
     #[test]
     fn actor_writes_user_input_to_owned_fd() {
-        let (handle, mut peer, _read_rx) = actor_with_socket_pair(false);
+        let (handle, mut peer, _read_rx) = actor_with_socket_pair();
 
         handle
             .try_write_user_input(Bytes::from_static(b"hello"))
@@ -1164,7 +830,7 @@ mod tests {
 
     #[test]
     fn actor_delays_enter_from_completed_prompt_write() {
-        let (handle, mut peer, _read_rx) = actor_with_socket_pair(false);
+        let (handle, mut peer, _read_rx) = actor_with_socket_pair();
         let text = Bytes::from(vec![b'x'; 4 * 1024 * 1024]);
         let text_len = text.len();
         let delay = Duration::from_millis(200);
@@ -1221,7 +887,7 @@ mod tests {
 
     #[test]
     fn actor_completes_empty_submission_parts() {
-        let (handle, mut peer, _read_rx) = actor_with_socket_pair(false);
+        let (handle, mut peer, _read_rx) = actor_with_socket_pair();
         peer.set_read_timeout(Some(Duration::from_secs(1)))
             .expect("peer timeout");
 
@@ -1244,9 +910,6 @@ mod tests {
                 Duration::from_millis(40),
             )
             .expect("empty enter submission queues");
-        let handoff_handle = handle.clone();
-        let handoff =
-            std::thread::spawn(move || handoff_handle.begin_handoff(Duration::from_millis(250)));
         let mut prompt = [0; 6];
         peer.read_exact(&mut prompt)
             .expect("peer receives prompt before empty enter");
@@ -1255,16 +918,12 @@ mod tests {
             .recv_timeout(Duration::from_secs(1))
             .expect("actor reports empty enter submission")
             .expect("empty enter submission completes");
-        handoff
-            .join()
-            .expect("handoff thread joins")
-            .expect("handoff resumes without an idle poll after submission");
         handle.shutdown();
     }
 
     #[test]
     fn actor_reports_peer_closure_during_submission_delay() {
-        let (handle, mut peer, _read_rx) = actor_with_socket_pair(false);
+        let (handle, mut peer, _read_rx) = actor_with_socket_pair();
         let completion = handle
             .queue_user_input_submission(
                 Bytes::from_static(b"prompt"),
@@ -1285,7 +944,7 @@ mod tests {
 
     #[test]
     fn actor_fails_buffered_submissions_on_exit() {
-        let (handle, mut peer, _read_rx) = actor_with_socket_pair(false);
+        let (handle, mut peer, _read_rx) = actor_with_socket_pair();
         let active = handle
             .queue_user_input_submission(
                 Bytes::from_static(b"first"),
@@ -1329,7 +988,6 @@ mod tests {
         let config = PtyIoActorConfig {
             pane_id: 1,
             master_fd: owned,
-            initially_quiesced: false,
             on_read: Box::new(|_| PtyReadResult::empty()),
             on_reader_exit: Some(Box::new({
                 let handle_slot = Arc::clone(&handle_slot);
@@ -1372,8 +1030,7 @@ mod tests {
     #[test]
     fn actor_wakes_idle_poll_for_user_input() {
         let (poll_tx, poll_rx) = std_mpsc::channel();
-        let (handle, mut peer, _read_rx) =
-            actor_with_socket_pair_and_poll_observer(false, Some(poll_tx));
+        let (handle, mut peer, _read_rx) = actor_with_socket_pair_and_poll_observer(Some(poll_tx));
         peer.set_read_timeout(Some(Duration::from_millis(500)))
             .expect("peer timeout");
         poll_rx
@@ -1421,7 +1078,6 @@ mod tests {
         let handle = PtyIoActor::spawn(PtyIoActorConfig {
             pane_id: 1,
             master_fd: owned,
-            initially_quiesced: false,
             on_read: Box::new(move |bytes| {
                 read_tx
                     .send(Bytes::copy_from_slice(bytes))
@@ -1461,10 +1117,6 @@ mod tests {
         assert_eq!(output_len, OUTPUT_LEN);
         output_writer.join().expect("output writer joins");
 
-        let handoff_handle = handle.clone();
-        let handoff =
-            std::thread::spawn(move || handoff_handle.begin_handoff(Duration::from_secs(1)));
-
         let mut received_input = vec![0; prefilled + marker.len() + 1];
         peer.read_exact(&mut received_input)
             .expect("peer receives prefill and queued input");
@@ -1478,34 +1130,23 @@ mod tests {
             .recv_timeout(Duration::from_secs(1))
             .expect("actor reports submission")
             .expect("submission completes");
-        handoff
-            .join()
-            .expect("handoff thread joins")
-            .expect("handoff waits for submission");
         handle.shutdown();
     }
 
     #[test]
-    fn actor_wakes_idle_poll_for_handoff_control() {
+    fn actor_wakes_idle_poll_for_control_command() {
         let (poll_tx, poll_rx) = std_mpsc::channel();
-        let (handle, _peer, _read_rx) =
-            actor_with_socket_pair_and_poll_observer(false, Some(poll_tx));
+        let (handle, _peer, _read_rx) = actor_with_socket_pair_and_poll_observer(Some(poll_tx));
         poll_rx
             .recv_timeout(Duration::from_secs(1))
             .expect("actor entered idle poll");
 
         let start = Instant::now();
-        let handoff_handle = handle.clone();
-        let handoff =
-            std::thread::spawn(move || handoff_handle.begin_handoff(Duration::from_secs(1)));
-
-        handoff
-            .join()
-            .expect("handoff thread joins")
-            .expect("handoff control should wake idle actor");
+        // A socket has no foreground process group; the reply itself is what matters.
+        assert_eq!(handle.foreground_process_group_id(), None);
         assert!(
             start.elapsed() < Duration::from_millis(500),
-            "handoff control should be driven by wake fd, not the idle poll timeout"
+            "control commands should be driven by wake fd, not the idle poll timeout"
         );
         handle.shutdown();
     }
@@ -1535,7 +1176,7 @@ mod tests {
 
     #[test]
     fn actor_delivers_fd_reads_to_callback() {
-        let (handle, mut peer, read_rx) = actor_with_socket_pair(false);
+        let (handle, mut peer, read_rx) = actor_with_socket_pair();
 
         peer.write_all(b"from-peer").expect("peer write");
 
@@ -1546,78 +1187,10 @@ mod tests {
         handle.shutdown();
     }
 
-    #[test]
-    fn begin_handoff_stops_reads_and_rejects_user_writes_until_rollback() {
-        let (handle, mut peer, read_rx) = actor_with_socket_pair(false);
-
-        handle
-            .begin_handoff(Duration::from_secs(1))
-            .expect("handoff quiesced");
-        let err = handle
-            .begin_handoff(Duration::from_secs(1))
-            .expect_err("concurrent handoff rejected");
-        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
-        assert!(handle
-            .try_write_user_input(Bytes::from_static(b"blocked"))
-            .is_err());
-
-        peer.write_all(b"held").expect("peer write during quiesce");
-        assert!(
-            read_rx.recv_timeout(Duration::from_millis(150)).is_err(),
-            "actor must not read while quiesced"
-        );
-
-        handle.rollback_handoff().expect("rollback resumes actor");
-        let read = read_rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("actor reads held bytes after rollback");
-        assert_eq!(read, Bytes::from_static(b"held"));
-
-        handle
-            .try_write_user_input(Bytes::from_static(b"after"))
-            .expect("write accepted after rollback");
-        let mut buf = [0u8; 5];
-        peer.read_exact(&mut buf).expect("peer receives after");
-        assert_eq!(&buf, b"after");
-        handle.shutdown();
-    }
-
-    #[test]
-    fn duplicate_for_handoff_requires_quiesced_actor() {
-        let (handle, mut peer, read_rx) = actor_with_socket_pair(false);
-
-        assert!(handle.duplicate_for_handoff().is_err());
-        handle
-            .begin_handoff(Duration::from_secs(1))
-            .expect("handoff quiesced");
-        let duplicate = handle
-            .duplicate_for_handoff()
-            .expect("handoff duplicate created");
-        assert!(duplicate >= 0);
-        unsafe {
-            libc::close(duplicate);
-        }
-        handle.rollback_handoff().expect("rollback resumes actor");
-
-        peer.write_all(b"still-live").expect("peer write");
-        let read = read_rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("actor still reads after duplicate closes");
-        assert_eq!(read, Bytes::from_static(b"still-live"));
-        handle.shutdown();
-    }
-
     #[tokio::test]
-    async fn input_preflight_preserves_handoff_and_shutdown_write_gates() {
-        let (handle, mut peer, _read_rx) = actor_with_socket_pair(false);
+    async fn input_preflight_preserves_shutdown_write_gate() {
+        let (handle, mut peer, _read_rx) = actor_with_socket_pair();
         let runtime = crate::terminal::TerminalRuntime::test_with_actor(handle.clone());
-        handle.begin_handoff(Duration::from_secs(1)).unwrap();
-        // A successful preflight is not permission to bypass the existing gate.
-        runtime.validate_input_submission(b"blocked").unwrap();
-        assert!(runtime
-            .try_send_bytes(Bytes::from_static(b"blocked"))
-            .is_err());
-        handle.rollback_handoff().unwrap();
         runtime.validate_input_submission(b"after").unwrap();
         runtime
             .try_send_bytes(Bytes::from_static(b"after"))
@@ -1626,13 +1199,15 @@ mod tests {
         peer.read_exact(&mut bytes).unwrap();
         assert_eq!(&bytes, b"after");
         handle.shutdown();
+        // A successful preflight is not permission to bypass the closed gate.
+        runtime.validate_input_submission(b"closed").unwrap();
         assert!(runtime
             .try_send_bytes(Bytes::from_static(b"closed"))
             .is_err());
     }
 
     #[test]
-    fn resize_and_nudge_keep_latest_request_when_command_queue_is_full() {
+    fn resize_keeps_latest_request_when_command_queue_is_full() {
         let (data_tx, _data_rx) = mpsc::channel(1);
         let (control_tx, _control_rx) = std_mpsc::channel();
         data_tx
@@ -1654,7 +1229,6 @@ mod tests {
 
         handle.resize(20, 80, 8, 16, vec![Bytes::from_static(b"old")]);
         handle.resize(40, 120, 9, 18, vec![Bytes::from_static(b"new")]);
-        handle.nudge_child_redraw_after_handoff(41, 121, 10, 20);
         handle.write_terminal_response(|| Some(Bytes::from_static(b"response")));
 
         let controls = controls.lock().expect("controls lock");
@@ -1668,15 +1242,6 @@ mod tests {
                     cell_height_px: 18,
                 },
                 terminal_responses: vec![Bytes::from_static(b"new")],
-            })
-        );
-        assert_eq!(
-            controls.nudge,
-            Some(PtyResize {
-                rows: 41,
-                cols: 121,
-                cell_width_px: 10,
-                cell_height_px: 20,
             })
         );
         assert_eq!(
@@ -1704,11 +1269,9 @@ mod tests {
             file: Arc::new(std::fs::File::from(owned)),
             data_rx,
             control_rx,
-            state: ActorState::Running,
             pending_writes: VecDeque::new(),
             current_write_offset: 0,
             active_submission: None,
-            pending_handoff: None,
             wake_read_fd: wake_pipe.read_fd,
             controls: Arc::clone(&controls),
             response_order: Arc::clone(&response_order),
@@ -1770,7 +1333,7 @@ mod tests {
 
     #[test]
     fn resize_writes_terminal_responses_after_applying_resize() {
-        let (handle, mut peer, _read_rx) = actor_with_socket_pair(false);
+        let (handle, mut peer, _read_rx) = actor_with_socket_pair();
         let response = Bytes::from_static(b"\x1B[48;40;100;720;900t");
 
         handle.resize(40, 100, 9, 18, vec![response.clone()]);
@@ -1783,7 +1346,7 @@ mod tests {
     }
 
     #[test]
-    fn handoff_control_is_not_blocked_by_full_data_queue() {
+    fn control_command_is_not_blocked_by_full_data_queue() {
         let (data_tx, _data_rx) = mpsc::channel(1);
         let (control_tx, control_rx) = std_mpsc::channel();
         data_tx
@@ -1802,77 +1365,21 @@ mod tests {
             input_guard: Default::default(),
         };
 
-        let handoff = std::thread::spawn(move || handle.begin_handoff(Duration::from_secs(1)));
+        let query = std::thread::spawn(move || handle.foreground_process_group_id());
         match control_rx
             .recv_timeout(Duration::from_secs(1))
-            .expect("handoff control command")
+            .expect("control command")
         {
-            PtyIoControlCommand::BeginHandoff(reply) => {
-                reply.send(Ok(())).expect("handoff waiter alive");
+            PtyIoControlCommand::ForegroundProcessGroup(reply) => {
+                reply.send(Some(7)).expect("query waiter alive");
             }
-            _ => panic!("expected begin handoff command"),
+            _ => panic!("expected foreground process group command"),
         }
 
-        handoff
-            .join()
-            .expect("handoff thread joins")
-            .expect("handoff succeeds despite full data queue");
-    }
-
-    #[test]
-    fn begin_handoff_drains_user_writes_already_in_command_queue() {
-        let (actor_socket, mut peer) = UnixStream::pair().expect("socket pair");
-        actor_socket
-            .set_nonblocking(true)
-            .expect("actor socket nonblocking");
-        peer.set_read_timeout(Some(Duration::from_secs(1)))
-            .expect("peer timeout");
-        let (data_tx, data_rx) = mpsc::channel(ACTOR_COMMAND_BUFFER);
-        let (_control_tx, control_rx) = std_mpsc::channel();
-        data_tx
-            .try_send(PtyIoDataCommand::WriteUserInput(Bytes::from_static(
-                b"queued-before-ack",
-            )))
-            .expect("queued write");
-        let mut runner = PtyIoActorRunner {
-            pane_id: 1,
-            file: Arc::new(std::fs::File::from(unsafe {
-                OwnedFd::from_raw_fd(actor_socket.into_raw_fd())
-            })),
-            data_rx,
-            control_rx,
-            state: ActorState::Running,
-            pending_writes: VecDeque::new(),
-            current_write_offset: 0,
-            active_submission: None,
-            pending_handoff: None,
-            wake_read_fd: fd::create_wake_pipe().expect("wake pipe").read_fd,
-            controls: Arc::new(Mutex::new(SharedPtyControls::default())),
-            response_order: Arc::new(Mutex::new(())),
-            on_read: Box::new(|_| PtyReadResult::empty()),
-            on_reader_exit: None,
-            poll_observer: None,
-        };
-
-        runner.begin_handoff().expect("handoff drains queued write");
-
-        let mut buf = [0u8; 17];
-        peer.read_exact(&mut buf)
-            .expect("queued write reaches peer before quiesce ack");
-        assert_eq!(&buf, b"queued-before-ack");
-        assert_eq!(runner.state, ActorState::Quiesced);
-    }
-
-    #[test]
-    fn release_after_commit_prevents_further_io() {
-        let (handle, mut peer, read_rx) = actor_with_socket_pair(false);
-
-        handle.release_after_commit().expect("actor released");
-        assert!(handle
-            .try_write_user_input(Bytes::from_static(b"blocked"))
-            .is_err());
-
-        let _ = peer.write_all(b"ignored");
-        assert!(read_rx.recv_timeout(Duration::from_millis(150)).is_err());
+        assert_eq!(
+            query.join().expect("query thread joins"),
+            Some(7),
+            "control command succeeds despite full data queue"
+        );
     }
 }

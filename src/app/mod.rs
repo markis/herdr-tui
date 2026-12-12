@@ -35,7 +35,6 @@ mod worktrees;
 
 use std::collections::HashMap;
 #[cfg(unix)]
-use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -141,14 +140,6 @@ impl AppPolicy {
         persist_session: false,
         persist_plugin_registry: false,
         background_updates: false,
-    };
-
-    #[cfg(unix)]
-    pub(crate) const HANDOFF_REPLACEMENT: Self = Self {
-        restore_session: false,
-        persist_session: true,
-        persist_plugin_registry: true,
-        background_updates: true,
     };
 }
 
@@ -486,7 +477,6 @@ impl App {
             plugin_installation_cleanup_allowed = crate::plugin_installations::retain_startup(
                 &mut plugin_installation_leases,
                 &restored_cwds,
-                false,
             );
         }
         // With sharing on, the document holds the layout; saved workspaces only seed or import.
@@ -804,79 +794,6 @@ impl App {
         }
         app.refresh_restored_workspace_git_metadata();
         Ok(app)
-    }
-
-    #[cfg(unix)]
-    pub fn new_from_handoff(
-        config: &Config,
-        config_diagnostic: Option<String>,
-        api_rx: tokio::sync::mpsc::UnboundedReceiver<crate::api::ApiRequestMessage>,
-        event_hub: crate::api::EventHub,
-        snapshot: &crate::persist::SessionSnapshot,
-        imports: &mut std::collections::HashMap<
-            u32,
-            crate::handoff_runtime::ImportedHandoffRuntime,
-        >,
-    ) -> io::Result<Self> {
-        let mut app = Self::try_new(
-            config,
-            AppPolicy::HANDOFF_REPLACEMENT,
-            config_diagnostic,
-            api_rx,
-            event_hub,
-        )?;
-        if !crate::plugin_installations::retain_startup(
-            &mut app.plugin_installation_leases,
-            &[],
-            true,
-        ) {
-            app.plugin_installation_cleanup_allowed = false;
-        }
-        let (workspaces, terminals, runtimes) = crate::persist::restore_handoff(
-            snapshot,
-            config.advanced.scrollback_limit_bytes,
-            &config.terminal.default_shell,
-            config.terminal.shell_mode,
-            imports,
-            app.event_tx.clone(),
-            app.render_notify.clone(),
-            app.render_dirty.clone(),
-        )?;
-        let pane_id_aliases = crate::persist::handoff_pane_aliases(snapshot, &workspaces);
-
-        app.state.pane_id_aliases = pane_id_aliases;
-        app.state.workspaces = workspaces;
-        app.state.terminals = terminals;
-        app.terminal_runtimes = runtimes.into();
-        app.state.active = snapshot
-            .active
-            .filter(|&idx| idx < app.state.workspaces.len());
-        app.state.selected = snapshot
-            .selected
-            .min(app.state.workspaces.len().saturating_sub(1));
-        app.state.mode = if app.state.active.is_some() {
-            state::Mode::Terminal
-        } else {
-            state::Mode::Navigate
-        };
-        app.last_focus = app.state.active.and_then(|idx| {
-            app.state
-                .workspaces
-                .get(idx)
-                .and_then(|ws| ws.focused_pane_id().map(|pane_id| (idx, pane_id)))
-        });
-        app.refresh_restored_workspace_git_metadata();
-        Ok(app)
-    }
-
-    #[cfg(unix)]
-    pub fn unpause_handoff_readers(&self) {
-        self.terminal_runtimes.set_handoff_readers_paused(false);
-    }
-
-    #[cfg(unix)]
-    pub fn assume_handoff_ownership(&mut self) {
-        self.terminal_runtimes.assume_handoff_ownership();
     }
 
     pub(crate) fn ensure_default_workspace(&mut self) -> bool {

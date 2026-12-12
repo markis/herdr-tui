@@ -25,14 +25,6 @@ pub struct HookAuthority {
     pub session_ref: Option<crate::agent_resume::AgentSessionRef>,
 }
 
-#[cfg(unix)]
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct HandoffAgentState {
-    authority: HookAuthority,
-    sequence: Option<u64>,
-    acquisition_pending: bool,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SuppressedFullLifecycleHookReport {
     agent_label: String,
@@ -233,79 +225,6 @@ impl TerminalState {
             self.agent_process_acquisition_pending = true;
         }
         mutation
-    }
-
-    #[cfg(unix)]
-    pub(crate) fn handoff_agent_state(&self) -> Option<HandoffAgentState> {
-        if !self.live_full_lifecycle_hook_authority() {
-            return None;
-        }
-        let authority = self.hook_authority.as_ref()?;
-        Some(HandoffAgentState {
-            authority: authority.clone(),
-            sequence: self.hook_report_sequences.get(&authority.source).copied(),
-            acquisition_pending: self.agent_process_acquisition_pending,
-        })
-    }
-
-    #[cfg(unix)]
-    pub(crate) fn restore_handoff_agent_state(&mut self, snapshot: HandoffAgentState) {
-        if let Some(sequence) = snapshot.sequence {
-            self.hook_report_sequences
-                .insert(snapshot.authority.source.clone(), sequence);
-        }
-        self.detected_agent = crate::detect::parse_agent_label(&snapshot.authority.agent_label);
-        self.state = snapshot.authority.state;
-        self.hook_authority = Some(snapshot.authority);
-        self.agent_process_acquisition_pending = snapshot.acquisition_pending;
-    }
-
-    #[cfg(unix)]
-    pub(crate) fn handoff_program_status(
-        &self,
-        latest_report: Option<crate::pane::ProgramStatusReport>,
-    ) -> Option<crate::handoff_runtime::HandoffProgramStatus> {
-        // The PTY reader is paused, but its latest report may still be queued.
-        let status = match latest_report {
-            Some((at, status))
-                if self
-                    .program_status_observed_at
-                    .is_none_or(|applied| at > applied) =>
-            {
-                status
-            }
-            _ => self.program_status,
-        }?;
-        Some(crate::handoff_runtime::HandoffProgramStatus {
-            state: status.state,
-            agent: status
-                .agent
-                .map(crate::detect::agent_label)
-                .map(str::to_owned),
-            fallback_agent_label: if self.program_status_active() {
-                self.program_status_fallback_agent_label.clone()
-            } else {
-                self.fallback_agent_label().map(str::to_owned)
-            },
-        })
-    }
-
-    #[cfg(unix)]
-    pub(crate) fn restore_handoff_program_status(
-        &mut self,
-        status: crate::handoff_runtime::HandoffProgramStatus,
-    ) {
-        self.set_program_status_at(
-            Some(ProgramStatus {
-                state: status.state,
-                agent: status
-                    .agent
-                    .as_deref()
-                    .and_then(crate::detect::parse_agent_label),
-            }),
-            Instant::now(),
-        );
-        self.program_status_fallback_agent_label = status.fallback_agent_label;
     }
 
     pub(crate) fn finish_agent_process_acquisition(&mut self) -> bool {
@@ -2758,39 +2677,6 @@ mod tests {
         terminal.set_program_status_at(Some(status), now);
         assert_eq!(terminal.effective_agent_label(), None);
         assert_eq!(terminal.state, AgentState::Idle);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn program_status_without_an_app_retains_its_identity_through_handoff() {
-        let mut terminal = test_terminal();
-        terminal.set_detected_state(Some(Agent::Pi), AgentState::Idle);
-        terminal.set_program_status_at(
-            Some(ProgramStatus {
-                state: AgentState::Blocked,
-                agent: None,
-            }),
-            Instant::now(),
-        );
-        terminal.set_detected_state(Some(Agent::Codex), AgentState::Working);
-        assert_eq!(terminal.effective_known_agent(), Some(Agent::Pi));
-
-        let handoff = terminal.handoff_program_status(None).unwrap();
-        let mut imported = test_terminal();
-        imported.set_detected_state(Some(Agent::Codex), AgentState::Working);
-        imported.restore_handoff_program_status(handoff);
-        assert_eq!(imported.effective_known_agent(), Some(Agent::Pi));
-        assert_eq!(imported.state, AgentState::Blocked);
-
-        let clear = imported
-            .set_program_status_at(None, Instant::now())
-            .unwrap();
-        assert!(clear.agent_released);
-        assert_eq!(imported.effective_agent_label(), None);
-        assert_eq!(imported.state, AgentState::Unknown);
-
-        imported.set_detected_state(Some(Agent::Codex), AgentState::Working);
-        assert_eq!(imported.effective_known_agent(), Some(Agent::Codex));
     }
 
     #[test]

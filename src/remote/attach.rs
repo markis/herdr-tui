@@ -58,13 +58,8 @@ pub(crate) fn run_remote(remote: RemoteLaunch) -> io::Result<()> {
     let program = std::env::args()
         .next()
         .unwrap_or_else(|| "herdr".to_string());
-    let reattach_command = reattach_command(
-        &program,
-        &remote.target,
-        &session_name,
-        remote.keybindings,
-        remote.live_handoff,
-    );
+    let reattach_command =
+        reattach_command(&program, &remote.target, &session_name, remote.keybindings);
     let manage_ssh_config = crate::config::Config::load()
         .config
         .remote
@@ -77,13 +72,11 @@ pub(crate) fn run_remote(remote: RemoteLaunch) -> io::Result<()> {
         manage_ssh_config,
         session_name.clone(),
     );
-    let prepared_remote =
-        prepare_remote_herdr(&remote_ssh, remote.live_handoff, require_surface_interest)?;
+    let prepared_remote = prepare_remote_herdr(&remote_ssh, require_surface_interest)?;
     ensure_remote_server_ready(
         &remote_ssh,
         &prepared_remote.remote_herdr,
         prepared_remote.stop_after_install_approved,
-        remote.live_handoff,
         require_surface_interest,
     )?;
 
@@ -223,13 +216,11 @@ impl SavedSshSetup {
             remote_herdr,
             candidates,
         } = self;
-        let prepared =
-            prepare_discovered_remote_herdr(&ssh, remote_herdr, &candidates, false, true)?;
+        let prepared = prepare_discovered_remote_herdr(&ssh, remote_herdr, &candidates, true)?;
         ensure_remote_server_ready(
             &ssh,
             &prepared.remote_herdr,
             prepared.stop_after_install_approved,
-            false,
             true,
         )?;
 
@@ -442,31 +433,6 @@ impl RemoteExecutable {
             Self::WindowsPath(path) => {
                 windows_powershell_streaming_application_command(path, &args)
             }
-        }
-    }
-
-    fn live_handoff_command(&self, session_name: &str, protocol: u32, version: &str) -> String {
-        let protocol = protocol.to_string();
-        match self {
-            Self::PosixShellPath(path) => format!(
-                "{} --import-exe {path} --expected-protocol {} --expected-version {}",
-                self.session_command(session_name, &["server", "live-handoff"]),
-                shell_quote(&protocol),
-                shell_quote(version),
-            ),
-            Self::WindowsPath(path) => self.session_command(
-                session_name,
-                &[
-                    "server",
-                    "live-handoff",
-                    "--import-exe",
-                    path,
-                    "--expected-protocol",
-                    &protocol,
-                    "--expected-version",
-                    version,
-                ],
-            ),
         }
     }
 }
@@ -1485,26 +1451,18 @@ impl InstallSource {
 
 pub(super) fn prepare_remote_herdr(
     ssh: &RemoteSsh,
-    live_handoff_enabled: bool,
     require_surface_interest: bool,
 ) -> io::Result<PreparedRemoteHerdr> {
     let platform = detect_remote_platform(ssh)?.into_setup_platform();
     let remote_herdr = RemoteHerdr::for_platform(platform);
     let candidates = remote_binary_candidates(ssh, &remote_herdr)?;
-    prepare_discovered_remote_herdr(
-        ssh,
-        remote_herdr,
-        &candidates,
-        live_handoff_enabled,
-        require_surface_interest,
-    )
+    prepare_discovered_remote_herdr(ssh, remote_herdr, &candidates, require_surface_interest)
 }
 
 fn prepare_discovered_remote_herdr(
     ssh: &RemoteSsh,
     remote_herdr: RemoteHerdr,
     candidates: &[RemoteHerdr],
-    live_handoff_enabled: bool,
     require_surface_interest: bool,
 ) -> io::Result<PreparedRemoteHerdr> {
     if remote_herdr.platform.is_windows() {
@@ -1512,7 +1470,6 @@ fn prepare_discovered_remote_herdr(
             ssh,
             remote_herdr,
             candidates,
-            live_handoff_enabled,
             require_surface_interest,
         );
     }
@@ -1550,7 +1507,6 @@ fn prepare_discovered_remote_herdr(
         stop_after_install_approved = confirm_remote_install_with_running_server(
             ssh,
             status_probe_herdr,
-            live_handoff_enabled,
             require_surface_interest,
         )?;
     }
@@ -1609,7 +1565,6 @@ fn prepare_windows_remote_herdr(
     ssh: &RemoteSsh,
     remote_herdr: RemoteHerdr,
     candidates: &[RemoteHerdr],
-    live_handoff_enabled: bool,
     require_surface_interest: bool,
 ) -> io::Result<PreparedRemoteHerdr> {
     let override_package = remote_binary_override_path()?;
@@ -1634,12 +1589,7 @@ fn prepare_windows_remote_herdr(
     }
 
     let stop_after_install_approved = if let Some(candidate) = candidates.first() {
-        confirm_remote_install_with_running_server(
-            ssh,
-            candidate,
-            live_handoff_enabled,
-            require_surface_interest,
-        )?
+        confirm_remote_install_with_running_server(ssh, candidate, require_surface_interest)?
     } else {
         false
     };
@@ -2166,7 +2116,6 @@ enum RemoteServerStatus {
         endpoint_protocol_generation: Option<u32>,
         surface_interest: bool,
         health_check: bool,
-        live_handoff: bool,
         detached_server_daemon: bool,
     },
     NotRunning,
@@ -2194,7 +2143,6 @@ fn ensure_remote_server_ready(
     ssh: &RemoteSsh,
     remote_herdr: &RemoteHerdr,
     stop_after_install_approved: bool,
-    live_handoff_enabled: bool,
     require_surface_interest: bool,
 ) -> io::Result<()> {
     let status = remote_server_status(ssh, remote_herdr, require_surface_interest)?;
@@ -2203,7 +2151,6 @@ fn ensure_remote_server_ready(
         endpoint_protocol_generation,
         surface_interest,
         health_check,
-        live_handoff,
         detached_server_daemon,
     } = status
     else {
@@ -2220,16 +2167,6 @@ fn ensure_remote_server_ready(
         return Ok(());
     };
 
-    if live_handoff_enabled && live_handoff {
-        match live_handoff_remote_server(ssh, remote_herdr) {
-            Ok(()) => return Ok(()),
-            Err(err) => {
-                eprintln!("remote live handoff failed: {err}");
-                eprintln!("falling back to remote server restart.");
-            }
-        }
-    }
-
     if stop_after_install_approved {
         stop_remote_server(ssh, remote_herdr)?;
         return Ok(());
@@ -2244,7 +2181,6 @@ fn ensure_remote_server_ready(
 fn confirm_remote_install_with_running_server(
     ssh: &RemoteSsh,
     remote_herdr: &RemoteHerdr,
-    live_handoff_enabled: bool,
     require_surface_interest: bool,
 ) -> io::Result<bool> {
     let target = ssh.destination();
@@ -2279,7 +2215,6 @@ fn confirm_remote_install_with_running_server(
         endpoint_protocol_generation,
         surface_interest,
         health_check,
-        live_handoff,
         detached_server_daemon,
     } = &status
     else {
@@ -2290,8 +2225,6 @@ fn confirm_remote_install_with_running_server(
         *detached_server_daemon,
         *surface_interest,
         *health_check,
-        *live_handoff,
-        live_handoff_enabled,
         require_surface_interest,
     );
 
@@ -2309,7 +2242,6 @@ fn confirm_remote_install_with_running_server(
 
     if !io::stdin().is_terminal() {
         match plan {
-            RemoteInstallRunningServerPlan::LiveHandoff => return Ok(false),
             RemoteInstallRunningServerPlan::StopRequired(_) => {
                 return Err(io::Error::other(format!(
                     "remote herdr server on {target} is running v{}; run from an interactive terminal to approve stopping it for the update",
@@ -2318,16 +2250,6 @@ fn confirm_remote_install_with_running_server(
             }
             RemoteInstallRunningServerPlan::KeepRunning => return Ok(false),
         }
-    }
-
-    if plan == RemoteInstallRunningServerPlan::LiveHandoff {
-        eprintln!("remote herdr server on {target} is currently running:");
-        eprintln!("  server: v{}", version_label(version.as_deref()));
-        eprintln!(
-            "Herdr will install {} and hand off live pane processes to the prepared server.",
-            current_version()
-        );
-        return Ok(false);
     }
 
     eprintln!("remote herdr server on {target} is currently running:");
@@ -2464,7 +2386,6 @@ struct RemoteServerStatusJson {
 
 #[derive(Debug, Deserialize)]
 struct RemoteServerCapabilitiesJson {
-    live_handoff: bool,
     #[serde(default)]
     detached_server_daemon: bool,
     #[serde(default)]
@@ -2512,9 +2433,6 @@ fn parse_remote_server_status_json(status: &str) -> io::Result<RemoteServerStatu
         health_check: capabilities
             .as_ref()
             .is_some_and(|capabilities| capabilities.health_check),
-        live_handoff: capabilities
-            .as_ref()
-            .is_some_and(|capabilities| capabilities.live_handoff),
         detached_server_daemon: capabilities
             .as_ref()
             .is_some_and(|capabilities| capabilities.detached_server_daemon),
@@ -2593,33 +2511,6 @@ fn confirm_remote_server_stop(
     }
 
     Ok(false)
-}
-
-fn live_handoff_remote_server(ssh: &RemoteSsh, remote_herdr: &RemoteHerdr) -> io::Result<()> {
-    let status = remote_client_status(ssh, remote_herdr)?.ok_or_else(|| {
-        io::Error::other("could not inspect the prepared remote herdr binary before live handoff")
-    })?;
-    let protocol = status.protocol.ok_or_else(|| {
-        io::Error::other("prepared remote herdr did not report its private protocol")
-    })?;
-    let version = status
-        .version
-        .filter(|version| !version.is_empty())
-        .ok_or_else(|| io::Error::other("prepared remote herdr did not report its version"))?;
-    let command =
-        remote_herdr
-            .executable
-            .live_handoff_command(&ssh.session_name, protocol, &version);
-    let output = ssh.shell_output(&remote_herdr.platform, &command)?;
-    if !output.status.success() {
-        return Err(command_failed("remote server live handoff failed", &output));
-    }
-
-    eprintln!(
-        "handed off the remote herdr server on {}; reconnecting to the prepared server.",
-        ssh.target()
-    );
-    Ok(())
 }
 
 fn stop_remote_server(ssh: &RemoteSsh, remote_herdr: &RemoteHerdr) -> io::Result<()> {
@@ -2989,7 +2880,6 @@ fn reattach_command(
     target: &str,
     session_name: &str,
     keybindings: RemoteKeybindings,
-    live_handoff: bool,
 ) -> String {
     let program = crate::platform::remote_reattach_program(program);
     let target = crate::platform::remote_reattach_argument(target);
@@ -2997,9 +2887,6 @@ fn reattach_command(
     if keybindings != RemoteKeybindings::Local {
         command.push_str(" --remote-keybindings ");
         command.push_str(keybindings.as_str());
-    }
-    if live_handoff {
-        command.push_str(" --handoff");
     }
     if session_name != crate::session::DEFAULT_SESSION_NAME {
         command.push_str(" --session ");
@@ -4616,13 +4503,6 @@ mod tests {
                 format!("{} {command}", herdr.executable.display())
             );
         }
-        assert!(herdr
-            .executable
-            .live_handoff_command("agents", 19, "0.7.9")
-            .starts_with(&format!(
-                "{} --session agents server live-handoff",
-                herdr.executable.display()
-            )));
     }
 
     #[test]
@@ -4736,18 +4616,6 @@ mod tests {
     }
 
     #[test]
-    fn extract_remote_args_accepts_explicit_handoff() {
-        let args = vec!["herdr".into(), "--remote=dev".into(), "--handoff".into()];
-
-        let (cleaned, remote) = extract_remote_args(&args).unwrap();
-
-        assert_eq!(cleaned, vec!["herdr"]);
-        let remote = remote.unwrap();
-        assert_eq!(remote.target, "dev");
-        assert!(remote.live_handoff);
-    }
-
-    #[test]
     fn extract_remote_args_preserves_child_remote_options_after_separator() {
         let args = vec![
             "herdr".into(),
@@ -4759,7 +4627,6 @@ mod tests {
             "--remote".into(),
             "dev".into(),
             "--remote-keybindings=server".into(),
-            "--handoff".into(),
         ];
 
         let (cleaned, remote) = extract_remote_args(&args).unwrap();
@@ -4769,13 +4636,27 @@ mod tests {
     }
 
     #[test]
-    fn extract_remote_args_preserves_handoff_without_remote() {
-        let args = vec!["herdr".into(), "update".into(), "--handoff".into()];
+    fn strip_handoff_flag_removes_it_before_the_separator_only() {
+        let args: Vec<String> = ["herdr", "--remote", "dev", "--handoff", "--", "--handoff"]
+            .into_iter()
+            .map(String::from)
+            .collect();
 
-        let (cleaned, remote) = extract_remote_args(&args).unwrap();
+        let (stripped, found) = strip_handoff_flag(&args);
 
-        assert_eq!(cleaned, args);
-        assert!(remote.is_none());
+        assert!(found);
+        assert_eq!(stripped, ["herdr", "--remote", "dev", "--", "--handoff"]);
+        let (unchanged, found) = strip_handoff_flag(&stripped[..3]);
+        assert!(!found);
+        assert_eq!(unchanged, stripped[..3]);
+    }
+
+    #[test]
+    fn live_handoff_removed_notice_names_the_replacements() {
+        assert!(!LIVE_HANDOFF_REMOVED_NOTICE.contains('\n'));
+        assert!(LIVE_HANDOFF_REMOVED_NOTICE.contains("live handoff was removed"));
+        assert!(LIVE_HANDOFF_REMOVED_NOTICE.contains("herdr-core"));
+        assert!(LIVE_HANDOFF_REMOVED_NOTICE.contains("herdr server detach"));
     }
 
     #[test]
@@ -5472,7 +5353,6 @@ function Get-Process {
                 "user@host",
                 "work",
                 RemoteKeybindings::Local,
-                false,
             ),
             "target/release/herdr --remote user@host --session work"
         );
@@ -5482,7 +5362,6 @@ function Get-Process {
                 "host name",
                 crate::session::DEFAULT_SESSION_NAME,
                 RemoteKeybindings::Local,
-                false,
             ),
             "herdr --remote 'host name'"
         );
@@ -5492,19 +5371,8 @@ function Get-Process {
                 "host",
                 crate::session::DEFAULT_SESSION_NAME,
                 RemoteKeybindings::Server,
-                false,
             ),
             "herdr --remote host --remote-keybindings server"
-        );
-        assert_eq!(
-            reattach_command(
-                "herdr",
-                "host",
-                crate::session::DEFAULT_SESSION_NAME,
-                RemoteKeybindings::Local,
-                true,
-            ),
-            "herdr --remote host --handoff"
         );
     }
 
@@ -5518,7 +5386,6 @@ function Get-Process {
                 "host'name",
                 "work'name",
                 RemoteKeybindings::Local,
-                false,
             ),
             format!(
                 "& '{}' --remote 'host''name' --session 'work''name'",
@@ -5785,7 +5652,7 @@ function Get-Process {
     }
 
     #[test]
-    fn saved_machine_setup_handoffs_old_server_missing_presentation_fence() {
+    fn saved_machine_setup_stops_old_server_missing_presentation_fence() {
         let linux = RemotePlatform {
             os: "linux",
             arch: "x86_64",
@@ -5804,7 +5671,9 @@ function Get-Process {
         for (live_capabilities, expected) in [
             (
                 running_binary.endpoint_capabilities,
-                RemoteInstallRunningServerPlan::LiveHandoff,
+                RemoteInstallRunningServerPlan::StopRequired(
+                    RemoteServerRestartReason::SurfaceInterest,
+                ),
             ),
             (
                 installed.endpoint_capabilities,
@@ -5819,7 +5688,6 @@ function Get-Process {
                 endpoint_protocol_generation,
                 surface_interest,
                 health_check,
-                live_handoff,
                 detached_server_daemon,
                 ..
             } = parse_remote_server_status_json(
@@ -5836,8 +5704,6 @@ function Get-Process {
                     detached_server_daemon,
                     surface_interest,
                     health_check,
-                    live_handoff,
-                    true,
                     true,
                 ),
                 expected,
@@ -5890,7 +5756,6 @@ function Get-Process {
                 endpoint_protocol_generation: Some(1),
                 surface_interest: true,
                 health_check: true,
-                live_handoff: true,
                 detached_server_daemon: true
             }
         );
@@ -5908,7 +5773,6 @@ function Get-Process {
                 endpoint_protocol_generation: None,
                 surface_interest: false,
                 health_check: false,
-                live_handoff: false,
                 detached_server_daemon: false
             }
         );
@@ -6079,25 +5943,6 @@ function Get-Process {
         assert_eq!(protocol, 11);
         assert_eq!(asset.url(), "https://example.com/old");
         assert_eq!(asset.sha256(), Some("old"));
-    }
-
-    #[test]
-    fn remote_live_handoff_uses_prepared_binary_identity() {
-        let remote_herdr = RemoteHerdr::for_platform(RemotePlatform {
-            os: "linux",
-            arch: "x86_64",
-        });
-        let command = remote_herdr.executable.live_handoff_command(
-            crate::session::DEFAULT_SESSION_NAME,
-            19,
-            "0.7.9",
-        );
-        assert!(command.contains("--expected-protocol 19"));
-        assert!(command.contains("--expected-version 0.7.9"));
-        assert!(!command.contains(&format!(
-            "--expected-protocol {CURRENT_PROTOCOL} --expected-version {}",
-            current_version()
-        )));
     }
 
     #[test]

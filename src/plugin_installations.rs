@@ -110,7 +110,6 @@ fn retain_startup_installation(
     leases: &mut Leases,
     installation: PathBuf,
     restored_cwds: &[PathBuf],
-    handoff: bool,
 ) -> io::Result<()> {
     if leases.contains_key(&installation) {
         return Ok(());
@@ -129,29 +128,18 @@ fn retain_startup_installation(
             .unwrap_or_else(|_| cwd.clone())
             .starts_with(installation.join("checkout"))
     });
-    if !referenced && !handoff {
+    if !referenced {
         return Ok(());
     }
-    match file.try_lock() {
-        Ok(()) if !referenced => return Ok(()),
-        Ok(()) => file.unlock()?,
-        Err(TryLockError::WouldBlock) => {}
-        Err(TryLockError::Error(err)) => return Err(err),
-    }
-    // Also retain generations held by the outgoing server during handoff.
     file.lock_shared()?;
     leases.insert(installation, Arc::new(file));
     Ok(())
 }
 
-/// Best-effort: plugin store errors never block startup or handoff. Returns
+/// Best-effort: plugin store errors never block startup. Returns
 /// false when an installation may be unpinned; the caller must then skip
 /// startup cleanup so it never reclaims files a restored consumer still uses.
-pub(crate) fn retain_startup(
-    leases: &mut Leases,
-    restored_cwds: &[PathBuf],
-    handoff: bool,
-) -> bool {
+pub(crate) fn retain_startup(leases: &mut Leases, restored_cwds: &[PathBuf]) -> bool {
     let result = crate::persist::plugin_registry::with_registry_lock(|| {
         let mut errors = Vec::new();
         let installations = installations(&mut errors);
@@ -161,7 +149,7 @@ pub(crate) fn retain_startup(
         let mut complete = errors.is_empty();
         for installation in installations {
             if let Err(err) =
-                retain_startup_installation(leases, installation.clone(), restored_cwds, handoff)
+                retain_startup_installation(leases, installation.clone(), restored_cwds)
             {
                 tracing::warn!(%err, installation = %installation.display(), "failed to pin plugin installation");
                 complete = false;
@@ -378,36 +366,22 @@ mod tests {
     }
 
     #[test]
-    fn startup_retains_restored_and_handoff_generations_and_survives_pin_errors() {
+    fn startup_retains_restored_generations_and_survives_pin_errors() {
         with_config(|| {
             let (restored, _) = installation("example.restored");
-            let (handoff, _) = installation("example.handoff");
-            let outgoing = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(handoff.join(LEASE_FILE))
-                .unwrap();
-            outgoing.lock_shared().unwrap();
             let mut unrelated = Leases::new();
-            assert!(retain_startup(&mut unrelated, &[], false));
+            assert!(retain_startup(&mut unrelated, &[]));
             assert!(
                 unrelated.is_empty(),
-                "ordinary startup must not inherit other servers' pins"
+                "startup pins only installations restored panes use"
             );
             let mut incoming = Leases::new();
-            assert!(retain_startup(
-                &mut incoming,
-                &[restored.join("checkout")],
-                true
-            ));
-            drop(outgoing);
+            assert!(retain_startup(&mut incoming, &[restored.join("checkout")]));
             cleanup().unwrap();
             assert!(restored.exists());
-            assert!(handoff.exists());
             drop(incoming);
             cleanup().unwrap();
             assert!(!restored.exists());
-            assert!(!handoff.exists());
 
             // Corrupt registry contents disable plugins, not the server. The
             // startup scan needs serialization, not registry deserialization.
@@ -433,7 +407,7 @@ mod tests {
                 crate::plugin_paths::create_managed_installation("example.broken").unwrap();
             std::fs::create_dir(broken.join(LEASE_FILE)).unwrap();
             let (retired, _) = installation("example.unused");
-            assert!(!retain_startup(&mut Leases::new(), &[], true));
+            assert!(!retain_startup(&mut Leases::new(), &[]));
             let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
             let mut app = crate::app::App::try_new(
                 &crate::config::Config::default(),

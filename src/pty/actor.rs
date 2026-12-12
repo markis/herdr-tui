@@ -38,7 +38,6 @@ mod windows {
     pub(crate) struct PtyIoActorConfig {
         pub pane_id: u32,
         pub master: Box<dyn MasterPty + Send>,
-        pub initially_quiesced: bool,
         pub on_read: ReadCallback,
         pub on_reader_exit: Option<ReaderExitCallback>,
     }
@@ -206,7 +205,6 @@ mod windows {
             let PtyIoActorConfig {
                 pane_id,
                 master,
-                initially_quiesced,
                 mut on_read,
                 on_reader_exit,
             } = config;
@@ -222,7 +220,7 @@ mod windows {
             let (write_tx, write_rx) = std_mpsc::channel::<PtyIoWriteCommand>();
             let response_order = Arc::new(Mutex::new(()));
             let accepting = Arc::new(Mutex::new(InputAcceptance {
-                accepting: !initially_quiesced,
+                accepting: true,
                 enter_completion: None,
             }));
 

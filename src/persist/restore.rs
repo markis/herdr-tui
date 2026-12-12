@@ -63,7 +63,6 @@ type RestoredTab = (
     HashMap<TerminalId, TerminalRuntime>,
     HashMap<PaneId, u32>,
 );
-type RestoreFailures<T> = (T, usize);
 
 /// Restore workspaces from a snapshot. Each pane gets a fresh shell in its saved cwd.
 pub fn restore(
@@ -79,84 +78,50 @@ pub fn restore(
     render_notify: Arc<Notify>,
     render_dirty: Arc<RenderSignal>,
 ) -> RestoredSession {
-    let mut imported_panes = HashMap::new();
-    restore_with_imports(
-        snapshot,
-        history,
-        rows,
-        cols,
-        scrollback_limit_bytes,
-        crate::pane::PaneShellConfig::new(default_shell, shell_mode),
-        resume_agents_on_restore,
-        &mut imported_panes,
-        events,
-        render_notify,
-        render_dirty,
-    )
-}
-
-#[cfg(unix)]
-pub fn restore_handoff(
-    snapshot: &SessionSnapshot,
-    scrollback_limit_bytes: usize,
-    default_shell: &str,
-    shell_mode: crate::config::ShellModeConfig,
-    imports: &mut HashMap<u32, crate::handoff_runtime::ImportedHandoffRuntime>,
-    events: mpsc::Sender<AppEvent>,
-    render_notify: Arc<Notify>,
-    render_dirty: Arc<RenderSignal>,
-) -> std::io::Result<RestoredSession> {
-    restore_with_imports_strict(
-        snapshot,
-        None,
-        24,
-        80,
-        scrollback_limit_bytes,
-        crate::pane::PaneShellConfig::new(default_shell, shell_mode),
-        true,
-        imports,
-        events,
-        render_notify,
-        render_dirty,
-    )
-}
-
-#[cfg(unix)]
-pub fn handoff_pane_aliases(
-    snapshot: &SessionSnapshot,
-    workspaces: &[Workspace],
-) -> HashMap<u32, PaneId> {
-    let mut aliases = HashMap::new();
-    for (ws_snap, workspace) in snapshot.workspaces.iter().zip(workspaces) {
-        for (tab_snap, tab) in ws_snap.tabs.iter().zip(&workspace.tabs) {
-            let old_ids = collect_snapshot_pane_ids(&tab_snap.layout);
-            let new_ids = tab.layout.pane_ids();
-            for (old_id, new_id) in old_ids.into_iter().zip(new_ids) {
-                if old_id != new_id.raw() {
-                    aliases.insert(old_id, new_id);
-                }
+    let history = history.filter(|history| {
+        let matches = history.layout_fingerprint.is_some()
+            && history.layout_fingerprint == super::snapshot::layout_fingerprint(snapshot);
+        if !matches {
+            tracing::warn!("Ignoring pane history without a matching session layout");
+        }
+        matches
+    });
+    let mut workspaces = Vec::new();
+    let mut terminals = HashMap::new();
+    let mut terminal_runtimes = HashMap::new();
+    let mut resumed_agent_sessions = HashSet::new();
+    let shell_config = crate::pane::PaneShellConfig::new(default_shell, shell_mode);
+    #[cfg(unix)]
+    let adoptable = std::cell::RefCell::new(adoptable_core_terminals(snapshot));
+    for (idx, ws_snap) in snapshot.workspaces.iter().enumerate() {
+        let runtime_context = RestoreRuntimeContext {
+            scrollback_limit_bytes,
+            #[cfg(unix)]
+            adoptable: &adoptable,
+            shell_config,
+            resume_agents_on_restore,
+            events: events.clone(),
+            render_notify: render_notify.clone(),
+            render_dirty: render_dirty.clone(),
+        };
+        let restored = restore_workspace(
+            ws_snap,
+            history.and_then(|history| history.workspaces.get(idx)),
+            rows,
+            cols,
+            &runtime_context,
+            &mut resumed_agent_sessions,
+        );
+        if let Some((workspace, restored_terminals, restored_runtimes)) = restored {
+            for terminal in restored_terminals {
+                terminals.insert(terminal.id.clone(), terminal);
             }
+            terminal_runtimes.extend(restored_runtimes);
+            workspaces.push(workspace);
         }
     }
-    aliases
-}
-
-#[cfg(unix)]
-fn collect_snapshot_pane_ids(node: &LayoutSnapshot) -> Vec<u32> {
-    let mut ids = Vec::new();
-    collect_snapshot_ids_inner(node, &mut ids);
-    ids
-}
-
-#[cfg(unix)]
-fn collect_snapshot_ids_inner(node: &LayoutSnapshot, ids: &mut Vec<u32>) {
-    match node {
-        LayoutSnapshot::Pane(id) => ids.push(*id),
-        LayoutSnapshot::Split { first, second, .. } => {
-            collect_snapshot_ids_inner(first, ids);
-            collect_snapshot_ids_inner(second, ids);
-        }
-    }
+    crate::workspace::reserve_workspace_ids(&workspaces);
+    (workspaces, terminals, terminal_runtimes)
 }
 
 fn migrated_public_pane_numbers_by_old_raw(
@@ -186,137 +151,6 @@ fn collect_layout_snapshot_pane_ids(node: &LayoutSnapshot, ids: &mut Vec<u32>) {
             collect_layout_snapshot_pane_ids(second, ids);
         }
     }
-}
-
-#[cfg(unix)]
-fn restore_with_imports_strict(
-    snapshot: &SessionSnapshot,
-    history: Option<&SessionHistorySnapshot>,
-    rows: u16,
-    cols: u16,
-    scrollback_limit_bytes: usize,
-    shell_config: crate::pane::PaneShellConfig<'_>,
-    resume_agents_on_restore: bool,
-    imported_panes: &mut HashMap<u32, crate::handoff_runtime::ImportedHandoffRuntime>,
-    events: mpsc::Sender<AppEvent>,
-    render_notify: Arc<Notify>,
-    render_dirty: Arc<RenderSignal>,
-) -> std::io::Result<RestoredSession> {
-    let (restored, failed_imports) = restore_with_imports_and_failures(
-        snapshot,
-        history,
-        rows,
-        cols,
-        scrollback_limit_bytes,
-        shell_config,
-        resume_agents_on_restore,
-        imported_panes,
-        events,
-        render_notify,
-        render_dirty,
-    );
-    if failed_imports > 0 {
-        return Err(std::io::Error::other(format!(
-            "handoff failed to restore {failed_imports} imported pane runtime(s)"
-        )));
-    }
-    if !imported_panes.is_empty() {
-        return Err(std::io::Error::other(format!(
-            "handoff import did not consume {} pane runtime(s)",
-            imported_panes.len()
-        )));
-    }
-    Ok(restored)
-}
-
-fn restore_with_imports(
-    snapshot: &SessionSnapshot,
-    history: Option<&SessionHistorySnapshot>,
-    rows: u16,
-    cols: u16,
-    scrollback_limit_bytes: usize,
-    shell_config: crate::pane::PaneShellConfig<'_>,
-    resume_agents_on_restore: bool,
-    imported_panes: &mut HashMap<u32, crate::handoff_runtime::ImportedHandoffRuntime>,
-    events: mpsc::Sender<AppEvent>,
-    render_notify: Arc<Notify>,
-    render_dirty: Arc<RenderSignal>,
-) -> RestoredSession {
-    restore_with_imports_and_failures(
-        snapshot,
-        history,
-        rows,
-        cols,
-        scrollback_limit_bytes,
-        shell_config,
-        resume_agents_on_restore,
-        imported_panes,
-        events,
-        render_notify,
-        render_dirty,
-    )
-    .0
-}
-
-fn restore_with_imports_and_failures(
-    snapshot: &SessionSnapshot,
-    history: Option<&SessionHistorySnapshot>,
-    rows: u16,
-    cols: u16,
-    scrollback_limit_bytes: usize,
-    shell_config: crate::pane::PaneShellConfig<'_>,
-    resume_agents_on_restore: bool,
-    imported_panes: &mut HashMap<u32, crate::handoff_runtime::ImportedHandoffRuntime>,
-    events: mpsc::Sender<AppEvent>,
-    render_notify: Arc<Notify>,
-    render_dirty: Arc<RenderSignal>,
-) -> RestoreFailures<RestoredSession> {
-    let history = history.filter(|history| {
-        let matches = history.layout_fingerprint.is_some()
-            && history.layout_fingerprint == super::snapshot::layout_fingerprint(snapshot);
-        if !matches {
-            tracing::warn!("Ignoring pane history without a matching session layout");
-        }
-        matches
-    });
-    let mut workspaces = Vec::new();
-    let mut terminals = HashMap::new();
-    let mut terminal_runtimes = HashMap::new();
-    let mut resumed_agent_sessions = HashSet::new();
-    let mut failed_imports = 0;
-    #[cfg(unix)]
-    let adoptable = std::cell::RefCell::new(adoptable_core_terminals(snapshot));
-    for (idx, ws_snap) in snapshot.workspaces.iter().enumerate() {
-        let runtime_context = RestoreRuntimeContext {
-            scrollback_limit_bytes,
-            #[cfg(unix)]
-            adoptable: &adoptable,
-            shell_config,
-            resume_agents_on_restore,
-            events: events.clone(),
-            render_notify: render_notify.clone(),
-            render_dirty: render_dirty.clone(),
-        };
-        let (restored, workspace_failed_imports) = restore_workspace(
-            ws_snap,
-            history.and_then(|history| history.workspaces.get(idx)),
-            rows,
-            cols,
-            &runtime_context,
-            &mut resumed_agent_sessions,
-            imported_panes,
-        );
-        failed_imports += workspace_failed_imports;
-        if let Some((workspace, restored_terminals, restored_runtimes)) = restored {
-            for terminal in restored_terminals {
-                terminals.insert(terminal.id.clone(), terminal);
-            }
-            terminal_runtimes.extend(restored_runtimes);
-            workspaces.push(workspace);
-        }
-    }
-    crate::workspace::reserve_workspace_ids(&workspaces);
-    ((workspaces, terminals, terminal_runtimes), failed_imports)
 }
 
 /// Live core terminals of this herdr session that saved panes name, by key.
@@ -353,8 +187,7 @@ fn restore_workspace(
     cols: u16,
     runtime_context: &RestoreRuntimeContext<'_>,
     resumed_agent_sessions: &mut HashSet<String>,
-    imported_panes: &mut HashMap<u32, crate::handoff_runtime::ImportedHandoffRuntime>,
-) -> RestoreFailures<Option<RestoredWorkspace>> {
+) -> Option<RestoredWorkspace> {
     let mut tabs = Vec::new();
     let mut terminals = Vec::new();
     let mut terminal_runtimes = HashMap::new();
@@ -394,11 +227,10 @@ fn restore_workspace(
         .and_then(|max| max.checked_add(1))
         .unwrap_or(1)
         .max(snap.next_public_tab_number);
-    let mut failed_imports = 0;
 
     for (idx, tab_snap) in snap.tabs.iter().enumerate() {
         let tab_number = snap.public_tab_numbers.get(idx).copied().unwrap_or(idx + 1);
-        let (restored_tab, tab_failed_imports) = restore_tab(
+        let restored_tab = restore_tab(
             tab_snap,
             history.and_then(|history| history.tabs.get(idx)),
             tab_number,
@@ -407,10 +239,8 @@ fn restore_workspace(
             cols,
             runtime_context,
             resumed_agent_sessions,
-            imported_panes,
             &public_pane_ids_by_old_raw,
         );
-        failed_imports += tab_failed_imports;
         let Some((mut tab, restored_terminals, restored_runtimes, reverse_id_map)) = restored_tab
         else {
             continue;
@@ -442,11 +272,11 @@ fn restore_workspace(
     }
 
     if tabs.is_empty() {
-        return (None, failed_imports);
+        return None;
     }
 
-    (
-        Some(Workspace {
+    Some((
+        Workspace {
             id: workspace_id,
             custom_name: snap.custom_name.clone(),
             identity_cwd: snap.identity_cwd.clone(),
@@ -469,10 +299,10 @@ fn restore_workspace(
             tabs,
             #[cfg(test)]
             test_runtimes: HashMap::new(),
-        })
-        .map(|workspace| (workspace, terminals, terminal_runtimes)),
-        failed_imports,
-    )
+        },
+        terminals,
+        terminal_runtimes,
+    ))
 }
 
 fn unavailable_restored_terminal(
@@ -555,9 +385,8 @@ fn restore_tab(
     cols: u16,
     runtime_context: &RestoreRuntimeContext<'_>,
     resumed_agent_sessions: &mut HashSet<String>,
-    imported_panes: &mut HashMap<u32, crate::handoff_runtime::ImportedHandoffRuntime>,
     public_pane_ids_by_old_raw: &HashMap<u32, String>,
-) -> RestoreFailures<Option<RestoredTab>> {
+) -> Option<RestoredTab> {
     let (node, id_map) = restore_node_remapped(&snap.layout);
     let reverse_id_map: HashMap<PaneId, u32> = id_map
         .iter()
@@ -568,7 +397,6 @@ fn restore_tab(
     let mut panes = HashMap::new();
     let mut terminals = Vec::new();
     let mut terminal_runtimes = HashMap::new();
-    let mut failed_imports = 0;
     for id in &pane_ids {
         let old_id = reverse_id_map.get(id);
         let saved_pane = old_id.and_then(|old_id| snap.panes.get(old_id));
@@ -577,7 +405,6 @@ fn restore_tab(
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| "/".into()));
 
         let cwd = saved_cwd;
-        let has_import = old_id.is_some_and(|old_id| imported_panes.contains_key(old_id));
         #[cfg(unix)]
         let saved_core_terminal = saved_pane.and_then(|pane| {
             let key = pane.core_terminal.as_deref()?;
@@ -586,7 +413,7 @@ fn restore_tab(
         });
         #[cfg(not(unix))]
         let saved_core_terminal: Option<()> = None;
-        if !has_import && saved_core_terminal.is_none() && !cwd.is_dir() {
+        if saved_core_terminal.is_none() && !cwd.is_dir() {
             let terminal = unavailable_restored_terminal(
                 saved_pane,
                 cwd,
@@ -644,8 +471,6 @@ fn restore_tab(
                 )
             })
             .unwrap_or_default();
-        let imported_runtime = old_pane_id.and_then(|old_id| imported_panes.remove(&old_id));
-        let was_imported = imported_runtime.is_some();
         #[cfg(unix)]
         let adopted_runtime = saved_core_terminal.and_then(|core_terminal| {
             TerminalRuntime::adopt_core_terminal(
@@ -675,17 +500,8 @@ fn restore_tab(
         });
         #[cfg(not(unix))]
         let adopted_runtime: Option<TerminalRuntime> = None;
-        let was_adopted = adopted_runtime.is_some();
         // The program kept running, so its pane state carries over and nothing is resumed.
-        let program_continued = was_imported || was_adopted;
-        #[cfg(unix)]
-        let handoff_agent_state = imported_runtime
-            .as_ref()
-            .and_then(|imported| imported.state.agent_state.clone());
-        #[cfg(unix)]
-        let handoff_program_status = imported_runtime
-            .as_ref()
-            .and_then(|imported| imported.state.program_status.clone());
+        let program_continued = adopted_runtime.is_some();
         let pending_native_agent_restore = if program_continued {
             None
         } else {
@@ -727,65 +543,23 @@ fn restore_tab(
             continue;
         }
 
-        #[cfg(not(unix))]
-        if imported_runtime.is_some() {
-            failed_imports += 1;
-            continue;
-        }
-
-        let runtime_result = {
-            #[cfg(unix)]
-            if let Some(adopted) = adopted_runtime {
-                Ok(adopted)
-            } else if let Some(imported) = imported_runtime {
-                TerminalRuntime::from_handoff_fd(
-                    crate::handoff_runtime::ImportedHandoffRuntime {
-                        master_fd: imported.master_fd,
-                        state: imported.state.with_pane_id(*id),
-                    },
-                    runtime_context.scrollback_limit_bytes,
-                    crate::terminal_theme::TerminalTheme::default(),
-                    None,
-                    runtime_context.events.clone(),
-                    runtime_context.render_notify.clone(),
-                    runtime_context.render_dirty.clone(),
-                )
-            } else {
-                TerminalRuntime::spawn_with_initial_history(
-                    *id,
-                    rows,
-                    cols,
-                    cwd.clone(),
-                    runtime_context.scrollback_limit_bytes,
-                    crate::terminal_theme::TerminalTheme::default(),
-                    None,
-                    runtime_context.shell_config,
-                    &launch_env,
-                    startup.initial_history_ansi,
-                    runtime_context.events.clone(),
-                    runtime_context.render_notify.clone(),
-                    runtime_context.render_dirty.clone(),
-                )
-            }
-
-            #[cfg(not(unix))]
-            {
-                TerminalRuntime::spawn_with_initial_history(
-                    *id,
-                    rows,
-                    cols,
-                    cwd.clone(),
-                    runtime_context.scrollback_limit_bytes,
-                    crate::terminal_theme::TerminalTheme::default(),
-                    None,
-                    runtime_context.shell_config,
-                    &launch_env,
-                    startup.initial_history_ansi,
-                    runtime_context.events.clone(),
-                    runtime_context.render_notify.clone(),
-                    runtime_context.render_dirty.clone(),
-                )
-            }
+        let runtime_result = match adopted_runtime {
+            Some(adopted) => Ok(adopted),
+            None => TerminalRuntime::spawn_with_initial_history(
+                *id,
+                rows,
+                cols,
+                cwd.clone(),
+                runtime_context.scrollback_limit_bytes,
+                crate::terminal_theme::TerminalTheme::default(),
+                None,
+                runtime_context.shell_config,
+                &launch_env,
+                startup.initial_history_ansi,
+                runtime_context.events.clone(),
+                runtime_context.render_notify.clone(),
+                runtime_context.render_dirty.clone(),
+            ),
         };
 
         match runtime_result {
@@ -828,14 +602,6 @@ fn restore_tab(
                         std::time::Instant::now(),
                     );
                 }
-                #[cfg(unix)]
-                if let Some(agent_state) = handoff_agent_state {
-                    terminal.restore_handoff_agent_state(agent_state);
-                }
-                #[cfg(unix)]
-                if let Some(program_status) = handoff_program_status {
-                    terminal.restore_handoff_program_status(program_status);
-                }
                 runtime.sync_detection_authority(&terminal);
                 panes.insert(*id, PaneState::new(terminal_id.clone()));
                 terminal_runtimes.insert(terminal_id, runtime);
@@ -845,29 +611,18 @@ fn restore_tab(
                 if let Some(key) = startup.reserved_agent_session.as_deref() {
                     resumed_agent_sessions.remove(key);
                 }
-                if was_imported {
-                    failed_imports += 1;
-                    error!(
-                        tab = ?snap.custom_name,
-                        pane_id = id.raw(),
-                        err = %e,
-                        "failed to restore imported pane"
-                    );
-                }
                 error!(
                     tab = ?snap.custom_name,
                     pane_id = id.raw(),
                     err = %e,
                     "failed to restore pane"
                 );
-                if !was_imported {
-                    let terminal = unavailable_restored_terminal(
-                        saved_pane, cwd,
-                        format!("Could not start the saved shell: {e}. Fix the shell configuration and restart this session."),
-                    );
-                    panes.insert(*id, PaneState::new(terminal.id.clone()));
-                    terminals.push(terminal);
-                }
+                let terminal = unavailable_restored_terminal(
+                    saved_pane, cwd,
+                    format!("Could not start the saved shell: {e}. Fix the shell configuration and restart this session."),
+                );
+                panes.insert(*id, PaneState::new(terminal.id.clone()));
+                terminals.push(terminal);
             }
         }
     }
@@ -877,7 +632,7 @@ fn restore_tab(
             tab = ?snap.custom_name,
             "no panes could be restored for tab, dropping it"
         );
-        return (None, failed_imports);
+        return None;
     }
 
     let surviving: HashSet<PaneId> = panes.keys().copied().collect();
@@ -886,39 +641,36 @@ fn restore_tab(
             tab = ?snap.custom_name,
             "restored tab lost all panes after pruning missing layout nodes"
         );
-        return (None, failed_imports);
+        return None;
     };
     let pane_ids = collect_pane_ids(&node);
     let Some(focus) = resolve_restored_pane(snap.focused, &id_map, &surviving, &pane_ids) else {
-        return (None, failed_imports);
+        return None;
     };
     let Some(root_pane) = resolve_restored_pane(snap.root_pane, &id_map, &surviving, &pane_ids)
     else {
-        return (None, failed_imports);
+        return None;
     };
     let layout = TileLayout::from_saved(node, focus);
 
-    (
-        Some((
-            crate::workspace::Tab {
-                custom_name: snap.custom_name.clone(),
-                number,
-                root_pane,
-                layout,
-                panes,
-                #[cfg(test)]
-                runtimes: HashMap::new(),
-                zoomed: snap.zoomed,
-                events: runtime_context.events.clone(),
-                render_notify: runtime_context.render_notify.clone(),
-                render_dirty: runtime_context.render_dirty.clone(),
-            },
-            terminals,
-            terminal_runtimes,
-            reverse_id_map,
-        )),
-        failed_imports,
-    )
+    Some((
+        crate::workspace::Tab {
+            custom_name: snap.custom_name.clone(),
+            number,
+            root_pane,
+            layout,
+            panes,
+            #[cfg(test)]
+            runtimes: HashMap::new(),
+            zoomed: snap.zoomed,
+            events: runtime_context.events.clone(),
+            render_notify: runtime_context.render_notify.clone(),
+            render_dirty: runtime_context.render_dirty.clone(),
+        },
+        terminals,
+        terminal_runtimes,
+        reverse_id_map,
+    ))
 }
 
 fn pane_restore_startup<'a>(
@@ -2048,132 +1800,6 @@ mod tests {
             runtimes.is_empty(),
             "native agent restore should not spawn a fallback-size runtime during snapshot restore"
         );
-        let mut imports = HashMap::new();
-        let (_handoff_workspaces, handoff_terminals, handoff_runtimes) = restore_handoff(
-            &snapshot,
-            0,
-            test_restore_shell(),
-            crate::config::ShellModeConfig::NonLogin,
-            &mut imports,
-            mpsc::channel(4).0,
-            Arc::new(Notify::new()),
-            Arc::new(RenderSignal::new()),
-        )
-        .expect("handoff restore should preserve pending native agent resume");
-        let handoff_terminal = handoff_terminals
-            .values()
-            .next()
-            .expect("handoff restore should create terminal state");
-        assert!(
-            handoff_terminal.pending_agent_resume_plan.is_some(),
-            "handoff restore should preserve pending native agent resume intent"
-        );
-        assert!(
-            handoff_runtimes.is_empty(),
-            "handoff restore should not replace pending native agent resume with a shell runtime"
-        );
-    }
-
-    #[tokio::test]
-    #[cfg(unix)]
-    async fn live_handoff_preserves_hook_status_until_next_report() {
-        for state_before_handoff in [AgentState::Working, AgentState::Blocked] {
-            let (snapshot, _) = snapshot_with_saved_pane_history();
-            let (events, _events_rx) = mpsc::channel(32);
-            let (workspaces, mut terminals, runtimes) = restore(
-                &snapshot,
-                None,
-                24,
-                80,
-                4096,
-                test_restore_shell(),
-                crate::config::ShellModeConfig::NonLogin,
-                false,
-                events.clone(),
-                Arc::new(Notify::new()),
-                Arc::new(RenderSignal::new()),
-            );
-            let terminal = terminals.values_mut().next().unwrap();
-            terminal
-                .set_detected_agent_process_at(crate::detect::Agent::Pi, std::time::Instant::now());
-            terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
-                source: "herdr:pi".into(),
-                agent: "pi".into(),
-                session_ref: crate::agent_resume::AgentSessionRef::path(
-                    "/var/tmp/handoff-test.jsonl",
-                )
-                .unwrap(),
-            });
-            terminal.set_hook_authority_with_session_ref(
-                "herdr:pi".into(),
-                "pi".into(),
-                state_before_handoff,
-                None,
-                Some(
-                    crate::agent_resume::AgentSessionRef::path("/var/tmp/handoff-test.jsonl")
-                        .unwrap(),
-                ),
-                Some(1),
-            );
-            assert_eq!(terminal.state, state_before_handoff);
-            let runtimes = crate::terminal::TerminalRuntimeRegistry::from(runtimes);
-            let snapshot = crate::persist::capture(&workspaces, &terminals, &runtimes, Some(0), 0);
-            let pane_id = workspaces[0].tabs[0].panes.keys().next().copied().unwrap();
-            let runtime = runtimes.values().next().unwrap();
-            runtime
-                .pause_handoff_reader(std::time::Duration::from_secs(2))
-                .unwrap();
-            let mut state = runtime.handoff_runtime_state(pane_id.raw());
-            state.agent_state = terminals.values().next().unwrap().handoff_agent_state();
-            let state = serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
-            let mut imports = HashMap::from([(
-                pane_id.raw(),
-                crate::handoff_runtime::ImportedHandoffRuntime {
-                    master_fd: runtime.duplicate_handoff_fd().unwrap(),
-                    state,
-                },
-            )]);
-            let (_, mut restored_terminals, restored_runtimes) = restore_handoff(
-                &snapshot,
-                4096,
-                test_restore_shell(),
-                crate::config::ShellModeConfig::NonLogin,
-                &mut imports,
-                events,
-                Arc::new(Notify::new()),
-                Arc::new(RenderSignal::new()),
-            )
-            .unwrap();
-            drop(restored_runtimes);
-            drop(runtimes);
-            let terminal = restored_terminals.values_mut().next().unwrap();
-            assert_eq!(terminal.state, state_before_handoff);
-            terminal.set_detected_state(Some(crate::detect::Agent::Pi), AgentState::Idle);
-            assert_eq!(
-                terminal.state, state_before_handoff,
-                "screen fallback must not erase the transferred hook status"
-            );
-            terminal.set_hook_authority_with_session_ref(
-                "herdr:pi".into(),
-                "pi".into(),
-                AgentState::Idle,
-                None,
-                Some(
-                    crate::agent_resume::AgentSessionRef::path("/var/tmp/handoff-test.jsonl")
-                        .unwrap(),
-                ),
-                Some(2),
-            );
-            assert_eq!(
-                terminal.state,
-                AgentState::Idle,
-                "the next hook report must take effect immediately"
-            );
-            assert_eq!(
-                terminal.finish_agent_process_acquisition(),
-                state_before_handoff == AgentState::Blocked
-            );
-        }
     }
 
     #[tokio::test]

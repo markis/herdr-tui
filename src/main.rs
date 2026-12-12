@@ -28,7 +28,6 @@ mod core_client;
 mod detect;
 mod events;
 use ghostty_vt as ghostty;
-mod handoff_runtime;
 mod input;
 mod integration;
 mod ipc;
@@ -543,6 +542,10 @@ fn main() -> io::Result<()> {
             std::process::exit(2);
         }
     };
+    let (args, handoff_requested) = remote::strip_handoff_flag(&args);
+    if handoff_requested {
+        eprintln!("{}", remote::LIVE_HANDOFF_REMOVED_NOTICE);
+    }
     let (args, remote_launch) = match remote::extract_remote_args(&args) {
         Ok(parsed) => parsed,
         Err(err) => {
@@ -589,19 +592,19 @@ fn main() -> io::Result<()> {
     }
 
     if args.get(1).map(|s| s.as_str()) == Some("update") {
-        let options = match update::parse_self_update_args(&args[2..]) {
-            Ok(options) => options,
+        match update::parse_self_update_args(&args[2..]) {
+            Ok(()) => {}
             Err(err) if err.starts_with("usage:") => {
                 eprintln!("{err}");
                 std::process::exit(0);
             }
             Err(err) => {
                 eprintln!("{err}");
-                eprintln!("usage: herdr update [--handoff]");
+                eprintln!("usage: herdr update");
                 std::process::exit(2);
             }
-        };
-        match update::self_update(options) {
+        }
+        match update::self_update() {
             Ok(_) => return Ok(()),
             Err(e) => {
                 if e.starts_with("self-update is disabled") {
@@ -624,7 +627,7 @@ fn main() -> io::Result<()> {
         println!("       herdr --remote <ssh-target> [--session <name>]");
         println!("       herdr session attach <name>");
         println!("       herdr completion zsh");
-        println!("       herdr update [--handoff]");
+        println!("       herdr update");
         println!("       herdr channel set <stable|preview>");
         println!("       herdr machine <subcommand> ...");
         println!("       herdr server stop");
@@ -718,7 +721,6 @@ fn main() -> io::Result<()> {
         println!("  --remote <target>   Attach through SSH to a remote Herdr server");
         println!("  --remote-keybindings <local|server>");
         println!("                      Keybindings for --remote app attach (default: local)");
-        println!("  --handoff           Opt into live handoff for update or remote attach");
         println!("  --default-config    Print default configuration and exit");
         println!("  --skill             Print the agent skill file and exit");
         println!("  --version, -V       Print version and exit");

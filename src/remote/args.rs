@@ -25,11 +25,28 @@ impl RemoteKeybindings {
     }
 }
 
+pub(crate) const LIVE_HANDOFF_REMOVED_NOTICE: &str = "herdr: --handoff does nothing: live handoff was removed; on the herdr-core backend a restarted server takes its panes back by itself, and `herdr server detach` ends a server while its programs keep running";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RemoteLaunch {
     pub(crate) target: String,
     pub(crate) keybindings: RemoteKeybindings,
-    pub(crate) live_handoff: bool,
+}
+
+/// Removes every `--handoff` before `--`, returning whether one was present.
+pub(crate) fn strip_handoff_flag(args: &[String]) -> (Vec<String>, bool) {
+    let end = args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len());
+    let found = args[..end].iter().any(|arg| arg == "--handoff");
+    let stripped = args[..end]
+        .iter()
+        .filter(|arg| *arg != "--handoff")
+        .chain(&args[end..])
+        .cloned()
+        .collect();
+    (stripped, found)
 }
 
 pub(crate) fn extract_remote_args(
@@ -43,18 +60,12 @@ pub(crate) fn extract_remote_args(
     let mut remote_target = None;
     let mut keybindings = RemoteKeybindings::Local;
     let mut keybindings_seen = false;
-    let mut live_handoff = false;
     let mut index = 1;
     while index < args.len() {
         let arg = &args[index];
         if arg == "--" {
             cleaned.extend_from_slice(&args[index..]);
             break;
-        }
-        if arg == "--handoff" {
-            live_handoff = true;
-            index += 1;
-            continue;
         }
         if arg == "--remote" {
             if remote_target.is_some() {
@@ -104,13 +115,9 @@ pub(crate) fn extract_remote_args(
     let remote = remote_target.map(|target| RemoteLaunch {
         target,
         keybindings,
-        live_handoff,
     });
     if remote.is_none() && keybindings_seen {
         return Err("--remote-keybindings requires --remote".to_string());
-    }
-    if remote.is_none() && live_handoff {
-        cleaned.push("--handoff".to_string());
     }
 
     Ok((cleaned, remote))

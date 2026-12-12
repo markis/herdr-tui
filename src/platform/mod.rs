@@ -84,37 +84,23 @@ impl Drop for HostShutdownMonitor {
 
 /// A restart or shutdown the host announced but has not committed to yet.
 ///
-/// Live handoff carries it so a replacement server still recognizes the
-/// commit point. The value is captured when the old server builds its handoff
-/// manifest; announcements or cancellations that arrive after that and before
-/// the replacement starts its monitor reach only the old server. Each handoff
-/// phase may take up to 30 seconds, so that window can last tens of seconds.
-/// Only macOS reports an intent; the timestamp is in its boot-wide monotonic
-/// clock, which is shared by the old and new server processes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// Only macOS reports an intent; the timestamp is in its boot-wide monotonic clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HostShutdownIntent {
     announced_at_ns: u64,
 }
 
 /// The pending host shutdown intent shared by the server and its monitor.
-// Windows has no live handoff and no announcement to record, so nothing reads it there.
+// Windows has no announcement to record, so nothing reads it there.
 #[cfg_attr(windows, allow(dead_code))]
 #[derive(Debug, Clone, Default)]
 pub(crate) struct HostShutdownIntentCell(
     std::sync::Arc<std::sync::Mutex<Option<HostShutdownIntent>>>,
 );
 
-// Windows has no live handoff and no announcement to record, so nothing reads it there.
+// Windows has no announcement to record, so nothing reads it there.
 #[cfg_attr(windows, allow(dead_code))]
 impl HostShutdownIntentCell {
-    pub(crate) fn get(&self) -> Option<HostShutdownIntent> {
-        *self.lock()
-    }
-
-    pub(crate) fn set(&self, intent: Option<HostShutdownIntent>) {
-        *self.lock() = intent;
-    }
-
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<HostShutdownIntent>> {
         self.0
             .lock()
@@ -204,20 +190,12 @@ pub enum Signal {
 pub enum ChildExitReason {
     Exited,
     Interrupted,
-    /// Imported runtimes have no child wait handle in the replacement server.
-    #[cfg(unix)]
-    Handoff,
     WaitFailed,
 }
 
 impl ChildExitReason {
     pub(crate) fn requires_session_checkpoint(self) -> bool {
-        match self {
-            Self::Interrupted => true,
-            #[cfg(unix)]
-            Self::Handoff => true,
-            _ => false,
-        }
+        matches!(self, Self::Interrupted)
     }
 }
 
@@ -307,14 +285,12 @@ fn configure_background_command_platform(_command: &mut std::process::Command) {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PlatformCapabilities {
-    pub(crate) live_handoff: bool,
     pub(crate) direct_terminal_attach: bool,
     pub(crate) preserve_legacy_doubled_escape_input: bool,
 }
 
 pub(crate) const fn capabilities() -> PlatformCapabilities {
     PlatformCapabilities {
-        live_handoff: cfg!(unix),
         direct_terminal_attach: cfg!(unix),
         preserve_legacy_doubled_escape_input: cfg!(target_os = "macos"),
     }
@@ -403,7 +379,7 @@ pub(crate) fn leave_launcher_job() -> Option<String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn prepare_server_process(_handoff_import: bool) -> std::io::Result<bool> {
+pub(crate) fn prepare_server_process() -> std::io::Result<bool> {
     Ok(false)
 }
 
@@ -790,8 +766,6 @@ fn child_exit_classification_only_checkpoints_interruptions() {
     let status = portable_pty::ExitStatus::with_signal("Terminated: 15");
     assert_eq!(classify_child_exit(&status), ChildExitReason::Interrupted);
     assert!(classify_child_exit(&status).requires_session_checkpoint());
-    #[cfg(unix)]
-    assert!(ChildExitReason::Handoff.requires_session_checkpoint());
     assert!(!ChildExitReason::WaitFailed.requires_session_checkpoint());
 }
 

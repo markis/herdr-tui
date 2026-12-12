@@ -9,7 +9,6 @@ pub(super) enum RemoteServerRestartReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RemoteInstallRunningServerPlan {
     KeepRunning,
-    LiveHandoff,
     StopRequired(RemoteServerRestartReason),
 }
 
@@ -41,8 +40,6 @@ pub(super) fn remote_install_running_server_plan(
     detached_server_daemon: bool,
     surface_interest: bool,
     health_check: bool,
-    live_handoff: bool,
-    live_handoff_enabled: bool,
     require_surface_interest: bool,
 ) -> RemoteInstallRunningServerPlan {
     let Some(reason) = remote_server_restart_reason(
@@ -55,9 +52,6 @@ pub(super) fn remote_install_running_server_plan(
         return RemoteInstallRunningServerPlan::KeepRunning;
     };
 
-    if live_handoff_enabled && live_handoff {
-        return RemoteInstallRunningServerPlan::LiveHandoff;
-    }
     RemoteInstallRunningServerPlan::StopRequired(reason)
 }
 
@@ -140,22 +134,6 @@ mod tests {
                 false
             ),
             Some(RemoteServerRestartReason::DaemonDetach)
-        );
-    }
-
-    #[test]
-    fn saved_endpoint_can_explicitly_live_handoff_for_surface_support() {
-        assert_eq!(
-            remote_install_running_server_plan(
-                Some(crate::protocol::endpoint::ENDPOINT_PROTOCOL_GENERATION),
-                true,
-                false,
-                false,
-                true,
-                true,
-                true
-            ),
-            RemoteInstallRunningServerPlan::LiveHandoff
         );
     }
 }

@@ -6,8 +6,6 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::{layout::Rect, Frame};
-#[cfg(any(unix, test))]
-use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, Notify};
 use tracing::{debug, error, warn};
 use unicode_width::UnicodeWidthStr;
@@ -31,7 +29,6 @@ use super::{
         ghostty_mouse_event_from_motion_kind, ghostty_mouse_event_from_wheel_kind,
         legacy_shell_key, legacy_super_chord,
     },
-    kitty_keyboard::KittyKeyboardTracker,
     osc::{
         current_transient_default_color_owner, parse_reported_cwd,
         restore_host_terminal_theme_if_needed, write_host_terminal_theme_selective,
@@ -134,8 +131,8 @@ fn decscusr_cursor_shape(style: crate::ghostty::CursorVisualStyle, blinking: boo
     }
 }
 
-#[cfg(any(unix, test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InputState {
     pub alternate_screen: bool,
     pub application_cursor: bool,
@@ -144,9 +141,7 @@ pub struct InputState {
     pub mouse_protocol_mode: crate::input::MouseProtocolMode,
     pub mouse_protocol_encoding: crate::input::MouseProtocolEncoding,
     pub mouse_alternate_scroll: bool,
-    #[serde(default)]
     pub modify_other_keys: bool,
-    #[serde(default)]
     pub color_scheme_reporting: bool,
 }
 
@@ -208,7 +203,6 @@ pub(crate) struct GhosttyPaneCore {
     #[cfg(windows)]
     recent_fallback: windows_recent_fallback::Cache,
     pub render_state: crate::ghostty::RenderState,
-    pub kitty_keyboard: KittyKeyboardTracker,
     pub initial_default_foreground: Option<crate::ghostty::RgbColor>,
     pub initial_default_background: Option<crate::ghostty::RgbColor>,
     pub host_terminal_theme: crate::terminal_theme::TerminalTheme,
@@ -225,7 +219,7 @@ pub(crate) struct GhosttyPaneCore {
     windows_powershell_prompt_cwd_reporting: bool,
 }
 
-pub(crate) type ProgramStatusReport = (Instant, Option<ProgramStatus>);
+type ProgramStatusReport = (Instant, Option<ProgramStatus>);
 
 #[derive(Default)]
 struct ProgramStatusInbox {
@@ -286,11 +280,6 @@ impl PaneTerminal {
             .lock()
             .unwrap_or_else(|err| err.into_inner());
         std::mem::take(&mut inbox.reports)
-    }
-
-    #[cfg(unix)]
-    pub(super) fn latest_program_status_report(&self) -> Option<ProgramStatusReport> {
-        self.program_status.lock().ok()?.latest
     }
 
     pub(super) fn accept_reported_shell_return(&self, observed_at: Instant) -> bool {
@@ -509,7 +498,7 @@ impl PaneTerminal {
         Some((RetainedTextBuffer::new_search(cols, rows, 0), active_screen))
     }
 
-    #[cfg(any(unix, test))]
+    #[cfg(test)]
     pub fn input_state(&self) -> Option<InputState> {
         self.ghostty.input_state()
     }
@@ -711,13 +700,6 @@ impl PaneTerminal {
         fallback: crate::input::KeyboardProtocol,
     ) -> crate::input::KeyboardProtocol {
         self.ghostty.keyboard_protocol().unwrap_or(fallback)
-    }
-
-    #[cfg(unix)]
-    pub fn kitty_keyboard_state_ansi(&self) -> Option<String> {
-        self.ghostty
-            .kitty_keyboard_state_ansi()
-            .filter(|ansi| !ansi.is_empty())
     }
 
     pub fn encode_terminal_key(&self, key: crate::input::TerminalKey) -> Vec<u8> {
@@ -1266,7 +1248,6 @@ impl GhosttyPaneTerminal {
                 #[cfg(windows)]
                 recent_fallback: windows_recent_fallback::Cache::default(),
                 render_state,
-                kitty_keyboard: KittyKeyboardTracker::default(),
                 initial_default_foreground,
                 initial_default_background,
                 host_terminal_theme: crate::terminal_theme::TerminalTheme::default(),
@@ -1394,13 +1375,6 @@ impl GhosttyPaneTerminal {
             .and_then(|core| core.agent_osc_state.terminal_title().map(str::to_string))
     }
 
-    #[cfg(unix)]
-    pub fn seed_terminal_title(&self, title: Option<String>) {
-        if let Ok(mut core) = self.core.lock() {
-            core.agent_osc_state.seed_terminal_title(title);
-        }
-    }
-
     /// Returns the latest OSC 0/2 title retained for agent detection, or `""`
     /// if no title has been seen or the last update was an empty clear.
     pub fn agent_osc_title(&self) -> String {
@@ -1476,7 +1450,6 @@ impl GhosttyPaneTerminal {
         }
         let terminal_title_changed = core.agent_osc_state.observe(bytes);
 
-        core.kitty_keyboard.observe(bytes);
         let mut terminal_responses = Vec::new();
         core.default_color_event_tracker.observe(bytes);
         core.c1_xtgettcap_tracker.observe(bytes);
@@ -1676,97 +1649,9 @@ impl GhosttyPaneTerminal {
         let Ok(mut core) = self.core.lock() else {
             return;
         };
-        core.kitty_keyboard.observe(ansi.as_bytes());
         core.terminal.write(ansi.as_bytes());
         #[cfg(windows)]
         windows_recent_fallback::update(&mut core);
-        if let Ok(mut key_encoder) = self.key_encoder.lock() {
-            configure_key_encoder(&mut key_encoder, &core.terminal);
-        }
-    }
-
-    #[cfg(unix)]
-    pub fn seed_handoff_input_state(&self, input_state: InputState) {
-        let Ok(mut core) = self.core.lock() else {
-            return;
-        };
-
-        if input_state.alternate_screen {
-            core.terminal.write(b"\x1b[?1049h");
-        }
-        let _ = core.terminal.mode_set(
-            crate::ghostty::MODE_APPLICATION_CURSOR_KEYS,
-            input_state.application_cursor,
-        );
-        let _ = core.terminal.mode_set(
-            crate::ghostty::MODE_BRACKETED_PASTE,
-            input_state.bracketed_paste,
-        );
-        let _ = core.terminal.mode_set(
-            crate::ghostty::MODE_FOCUS_EVENT,
-            input_state.focus_reporting,
-        );
-        let _ = core.terminal.mode_set(
-            crate::ghostty::MODE_MOUSE_ALTERNATE_SCROLL,
-            input_state.mouse_alternate_scroll,
-        );
-        let _ = core.terminal.mode_set(
-            crate::ghostty::MODE_COLOR_SCHEME_REPORT,
-            input_state.color_scheme_reporting,
-        );
-
-        core.terminal
-            .write(b"\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l");
-        let mouse_mode_ansi: Option<&[u8]> = match input_state.mouse_protocol_mode {
-            crate::input::MouseProtocolMode::None => None,
-            crate::input::MouseProtocolMode::Press => Some(b"\x1b[?9h"),
-            crate::input::MouseProtocolMode::PressRelease => Some(b"\x1b[?1000h"),
-            crate::input::MouseProtocolMode::ButtonMotion => Some(b"\x1b[?1002h"),
-            crate::input::MouseProtocolMode::AnyMotion => Some(b"\x1b[?1003h"),
-        };
-        if let Some(ansi) = mouse_mode_ansi {
-            core.terminal.write(ansi);
-        }
-
-        core.terminal.write(b"\x1b[?1005l\x1b[?1006l\x1b[?1016l");
-        let mouse_encoding_ansi: Option<&[u8]> = match input_state.mouse_protocol_encoding {
-            crate::input::MouseProtocolEncoding::Default => None,
-            crate::input::MouseProtocolEncoding::Utf8 => Some(b"\x1b[?1005h"),
-            crate::input::MouseProtocolEncoding::Sgr => Some(b"\x1b[?1006h"),
-            crate::input::MouseProtocolEncoding::SgrPixels => Some(b"\x1b[?1016h"),
-        };
-        if let Some(ansi) = mouse_encoding_ansi {
-            core.terminal.write(ansi);
-        }
-
-        if input_state.modify_other_keys {
-            core.kitty_keyboard.observe(b"\x1b[>4;2m");
-            core.terminal.write(b"\x1b[>4;2m");
-        }
-
-        if let Ok(mut key_encoder) = self.key_encoder.lock() {
-            configure_key_encoder(&mut key_encoder, &core.terminal);
-        }
-    }
-
-    #[cfg(unix)]
-    pub fn seed_keyboard_protocol_flags(&self, flags: u16) {
-        if flags == 0 {
-            return;
-        }
-        self.seed_keyboard_protocol_ansi(&format!("\x1b[>{flags}u"));
-    }
-
-    #[cfg(unix)]
-    pub fn seed_keyboard_protocol_ansi(&self, ansi: &str) {
-        if ansi.is_empty() {
-            return;
-        }
-        let Ok(mut core) = self.core.lock() else {
-            return;
-        };
-        core.kitty_keyboard.observe(ansi.as_bytes());
-        core.terminal.write(ansi.as_bytes());
         if let Ok(mut key_encoder) = self.key_encoder.lock() {
             configure_key_encoder(&mut key_encoder, &core.terminal);
         }
@@ -1933,12 +1818,6 @@ impl GhosttyPaneTerminal {
         ))
     }
 
-    #[cfg(unix)]
-    pub fn kitty_keyboard_state_ansi(&self) -> Option<String> {
-        let core = self.core.lock().ok()?;
-        core.kitty_keyboard.replay_ansi()
-    }
-
     pub fn bracketed_paste_enabled(&self) -> bool {
         self.mode_enabled(crate::ghostty::MODE_BRACKETED_PASTE)
     }
@@ -1999,7 +1878,7 @@ impl GhosttyPaneTerminal {
 
     // This aggregate snapshot performs multiple terminal queries. Pane-scaled
     // callers should add a narrow accessor instead.
-    #[cfg(any(unix, test))]
+    #[cfg(test)]
     pub fn input_state(&self) -> Option<InputState> {
         let Ok(core) = self.core.lock() else {
             return None;
@@ -5278,59 +5157,6 @@ mod tests {
         assert_eq!(encoded, b"\x1bOA");
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn ghostty_seed_handoff_input_state_restores_input_modes() {
-        let (tx, _rx) = mpsc::channel(4);
-        let terminal = crate::ghostty::Terminal::new(80, 24, 0).unwrap();
-        let pane = GhosttyPaneTerminal::new(terminal, tx).unwrap();
-
-        pane.seed_handoff_input_state(InputState {
-            alternate_screen: true,
-            application_cursor: true,
-            bracketed_paste: true,
-            focus_reporting: true,
-            mouse_protocol_mode: crate::input::MouseProtocolMode::ButtonMotion,
-            mouse_protocol_encoding: crate::input::MouseProtocolEncoding::Sgr,
-            mouse_alternate_scroll: true,
-            modify_other_keys: true,
-            color_scheme_reporting: true,
-        });
-
-        assert_eq!(
-            pane.input_state(),
-            Some(InputState {
-                alternate_screen: true,
-                application_cursor: true,
-                bracketed_paste: true,
-                focus_reporting: true,
-                mouse_protocol_mode: crate::input::MouseProtocolMode::ButtonMotion,
-                mouse_protocol_encoding: crate::input::MouseProtocolEncoding::Sgr,
-                mouse_alternate_scroll: true,
-                modify_other_keys: true,
-                color_scheme_reporting: true,
-            })
-        );
-        assert_eq!(pane.modify_other_keys_level(), 2);
-
-        let encoded = pane.encode_terminal_key(crate::input::TerminalKey::new(
-            crossterm::event::KeyCode::Up,
-            crossterm::event::KeyModifiers::empty(),
-        ));
-        assert_eq!(encoded, b"\x1bOA");
-
-        let key = crate::input::parse_terminal_key_sequence("\x1b[13;2u").unwrap();
-        let encoded = pane.encode_terminal_key(key.clone());
-        assert_eq!(encoded, b"\x1b[27;2;13~");
-
-        let encoded = pane.encode_mouse_wheel(
-            crossterm::event::MouseEventKind::ScrollUp,
-            crate::input::mouse::Position::Cell { column: 11, row: 9 },
-            crossterm::event::KeyModifiers::empty(),
-        );
-        assert_eq!(encoded.as_deref(), Some(&b"\x1b[<64;12;10M"[..]));
-    }
-
     #[test]
     fn grouped_key_repeats_expand_at_the_destination() {
         let (tx, _rx) = mpsc::channel(4);
@@ -5448,52 +5274,6 @@ mod tests {
             Some(crate::input::KeyboardProtocol::Kitty { flags: 5 })
         );
         assert_eq!(encoded, b"\x1b[13;2u");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn ghostty_seed_keyboard_protocol_flags_restores_shift_enter_encoding() {
-        let (tx, _rx) = mpsc::channel(4);
-        let terminal = crate::ghostty::Terminal::new(80, 24, 0).unwrap();
-        let pane = GhosttyPaneTerminal::new(terminal, tx).unwrap();
-        pane.seed_keyboard_protocol_flags(5);
-
-        let key = crate::input::parse_terminal_key_sequence("\x1b[13;2u").unwrap();
-        let encoded = pane.encode_terminal_key(key.clone());
-
-        assert_eq!(
-            pane.keyboard_protocol(),
-            Some(crate::input::KeyboardProtocol::Kitty { flags: 5 })
-        );
-        assert_eq!(encoded, b"\x1b[13;2u");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn ghostty_keyboard_protocol_state_replays_nested_stack() {
-        let (tx, _rx) = mpsc::channel(4);
-        let terminal = crate::ghostty::Terminal::new(80, 24, 0).unwrap();
-        let pane = GhosttyPaneTerminal::new(terminal, tx.clone()).unwrap();
-        let pane_id = PaneId::from_raw(1);
-        pane.process_pty_bytes(pane_id, 0, b"\x1b[>1u\x1b[>5u", &tx);
-
-        let ansi = pane.kitty_keyboard_state_ansi().unwrap();
-
-        let (restored_tx, _restored_rx) = mpsc::channel(4);
-        let restored_terminal = crate::ghostty::Terminal::new(80, 24, 0).unwrap();
-        let restored = GhosttyPaneTerminal::new(restored_terminal, restored_tx).unwrap();
-        restored.seed_keyboard_protocol_ansi(&ansi);
-        assert_eq!(
-            restored.keyboard_protocol(),
-            Some(crate::input::KeyboardProtocol::Kitty { flags: 5 })
-        );
-
-        let (pop_tx, _pop_rx) = mpsc::channel(4);
-        restored.process_pty_bytes(pane_id, 0, b"\x1b[<u", &pop_tx);
-        assert_eq!(
-            restored.keyboard_protocol(),
-            Some(crate::input::KeyboardProtocol::Kitty { flags: 1 })
-        );
     }
 
     #[cfg(windows)]

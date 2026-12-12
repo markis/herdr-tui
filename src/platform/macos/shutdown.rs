@@ -492,29 +492,6 @@ mod tests {
         assert!(!harness.requested());
     }
 
-    #[test]
-    fn replacement_server_inherits_an_announced_restart() {
-        let old_intent = HostShutdownIntentCell::default();
-        let mut old = Harness::new("handoff-old", old_intent.clone());
-        old.post(&["restartinitiated"]);
-        assert!(!old.requested());
-        let carried = old_intent.get().expect("restart announced");
-        drop(old);
-
-        // The handoff manifest carries the intent as JSON to the new process.
-        let carried: HostShutdownIntent =
-            serde_json::from_str(&serde_json::to_string(&carried).unwrap()).unwrap();
-        let new_intent = HostShutdownIntentCell::default();
-        new_intent.set(Some(carried));
-        let mut new = Harness::new("handoff-new", new_intent);
-        new.post(&["logoutNoReturn"]);
-        assert!(new.requested());
-
-        let mut unarmed = Harness::new("handoff-unarmed", HostShutdownIntentCell::default());
-        unarmed.post(&["logoutNoReturn"]);
-        assert!(!unarmed.requested());
-    }
-
     #[tokio::test]
     async fn monitor_task_releases_its_watcher_when_aborted() {
         let requested = Arc::new(AtomicBool::new(false));

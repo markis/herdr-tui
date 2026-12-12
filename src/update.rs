@@ -45,9 +45,7 @@ const DEFAULT_FAKE_UPDATE_NOTES_VERSION: &str = "0.3.0";
 #[cfg(not(windows))]
 const SERVER_STOP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(not(windows))]
-const SERVER_HANDOFF_REQUEST_TIMEOUT: Duration = Duration::from_secs(240);
-#[cfg(not(windows))]
-const SERVER_HANDOFF_CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
+const SERVER_SHUTDOWN_CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(not(windows))]
 const SERVER_SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 fn fake_release_notes_body(version: &str) -> String {
@@ -208,9 +206,6 @@ struct UpdateManifest {
     version: String,
     #[cfg(not(windows))]
     endpoint_generation: Option<u32>,
-    /// Thin-client protocol spoken by this release, when advertised by the manifest.
-    #[cfg(not(windows))]
-    protocol: Option<u32>,
     notes: String,
     assets: BTreeMap<String, AssetRef>,
     #[serde(default)]
@@ -317,8 +312,6 @@ struct ReleaseInfo {
     channel: UpdateChannel,
     build_id: Option<String>,
     commit: Option<String>,
-    #[cfg(not(windows))]
-    target_protocol: Option<u32>,
     #[cfg(not(windows))]
     target_endpoint_generation: Option<u32>,
     download_url: String,
@@ -432,8 +425,6 @@ fn release_info_from_manifest(
         build_id: None,
         commit: None,
         #[cfg(not(windows))]
-        target_protocol: manifest.protocol,
-        #[cfg(not(windows))]
         target_endpoint_generation: manifest.endpoint_generation,
         download_url,
         sha256: Some(sha256),
@@ -520,8 +511,6 @@ fn release_info_from_preview_manifest(
         channel: UpdateChannel::Preview,
         build_id: Some(build_id.to_string()),
         commit: Some(manifest.commit.clone()),
-        #[cfg(not(windows))]
-        target_protocol: Some(manifest.protocol),
         #[cfg(not(windows))]
         target_endpoint_generation: manifest.endpoint_generation,
         download_url,
@@ -902,14 +891,6 @@ fn update_requires_server_restart(
 }
 
 #[cfg(not(windows))]
-fn server_supports_live_handoff(server: &crate::api::RuntimeStatus) -> bool {
-    server
-        .capabilities
-        .as_ref()
-        .is_some_and(|capabilities| capabilities.live_handoff)
-}
-
-#[cfg(not(windows))]
 fn parse_stop_old_servers_after_update_response(input: &str, default_yes: bool) -> Option<bool> {
     let trimmed = input.trim().to_ascii_lowercase();
     match trimmed.as_str() {
@@ -966,7 +947,6 @@ struct RunningServerUpdateDecision {
 #[cfg(not(windows))]
 enum RunningServerUpdateAction {
     None,
-    LiveHandoff,
     StopOldServer,
 }
 
@@ -976,11 +956,6 @@ enum RunningServerUpdateOutcome {
     CompatibleServerKept,
     RestartDeferred,
     Stopped,
-    LiveHandoffComplete,
-    FailedHandoffOldServerKept,
-    FailedHandoffOldServerStopped,
-    FailedHandoffNoServer,
-    FailedHandoffUnknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -992,15 +967,6 @@ struct RunningSessionUpdateOutcome {
     attach_command: Option<String>,
     server_version: Option<String>,
     outcome: RunningServerUpdateOutcome,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg(not(windows))]
-enum FailedHandoffServerState {
-    UpdatedServerRunning,
-    OldServerRunning(crate::api::RuntimeStatus),
-    NoServerResponding,
-    Unknown(String),
 }
 
 #[cfg(not(windows))]
@@ -1159,71 +1125,11 @@ fn target_client_protocol_server_is_running() -> Result<bool, String> {
     }))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) struct SelfUpdateOptions {
-    pub(crate) live_handoff: bool,
-}
-
-pub(crate) fn parse_self_update_args(args: &[String]) -> Result<SelfUpdateOptions, String> {
-    let mut options = SelfUpdateOptions::default();
-    for arg in args {
-        match arg.as_str() {
-            "--handoff" => options.live_handoff = true,
-            "--help" | "-h" => {
-                return Err("usage: herdr update [--handoff]".to_string());
-            }
-            _ => return Err(format!("unknown update option: {arg}")),
-        }
-    }
-    Ok(options)
-}
-
-#[cfg(not(windows))]
-fn prompt_to_stop_old_servers_before_update(
-    plans: &[RunningServerUpdatePlan],
-    release: &ReleaseInfo,
-) -> Result<bool, String> {
-    if !io::stdin().is_terminal() {
-        return Err(
-            "one or more Herdr sessions must stop for this update. Stop running Herdr sessions when ready, then run `herdr update` again from an interactive terminal."
-                .to_string(),
-        );
-    }
-
-    eprintln!(
-        "Running sessions that must stop to use {}:",
-        release.label()
-    );
-    for plan in plans {
-        eprintln!(
-            "  {}: server v{}",
-            plan.label(),
-            version_label(plan.server.version.as_deref())
-        );
-    }
-    eprintln!();
-    eprintln!("If you choose no, these sessions keep using the old server until you stop them.");
-    eprintln!("Stop the old server after installing? Stopping exits pane processes.");
-
-    loop {
-        eprint!("stop after installing? [y/N] ");
-        io::stderr()
-            .flush()
-            .map_err(|e| format!("failed to flush prompt: {e}"))?;
-
-        let mut input = String::new();
-        let read = io::stdin()
-            .read_line(&mut input)
-            .map_err(|e| format!("failed to read prompt response: {e}"))?;
-        if read == 0 {
-            return Ok(false);
-        }
-
-        match input.trim().to_ascii_lowercase().as_str() {
-            "y" | "yes" => return Ok(true),
-            "" | "n" | "no" => return Ok(false),
-            _ => eprintln!("please answer y or n"),
-        }
+pub(crate) fn parse_self_update_args(args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        None => Ok(()),
+        Some("--help" | "-h") => Err("usage: herdr update".to_string()),
+        Some(arg) => Err(format!("unknown update option: {arg}")),
     }
 }
 
@@ -1231,55 +1137,17 @@ fn prompt_to_stop_old_servers_before_update(
 fn confirm_running_server_update_action(
     plans: Vec<RunningServerUpdatePlan>,
     release: &ReleaseInfo,
-    options: SelfUpdateOptions,
-) -> Result<Vec<RunningServerUpdateDecision>, String> {
-    if plans.is_empty() {
-        return Ok(Vec::new());
+) -> Vec<RunningServerUpdateDecision> {
+    if !plans.is_empty() {
+        print_running_session_update_summary(&plans, release);
     }
-
-    print_running_session_update_summary(&plans, release, options);
-
-    if !options.live_handoff {
-        return Ok(plans
-            .into_iter()
-            .map(|plan| RunningServerUpdateDecision {
-                plan,
-                action: RunningServerUpdateAction::None,
-            })
-            .collect());
-    }
-
-    let handoff_unsupported_requiring_update: Vec<&RunningServerUpdatePlan> = plans
-        .iter()
-        .filter(|plan| !server_supports_live_handoff(&plan.server) && plan.requires_server_restart)
-        .collect();
-
-    let stop_unsupported = if handoff_unsupported_requiring_update.is_empty() {
-        false
-    } else {
-        let owned: Vec<RunningServerUpdatePlan> = handoff_unsupported_requiring_update
-            .iter()
-            .map(|plan| (*plan).clone())
-            .collect();
-        prompt_to_stop_old_servers_before_update(&owned, release)?
-    };
-
-    let mut decisions = Vec::new();
-    for plan in plans {
-        let action = if server_supports_live_handoff(&plan.server) {
-            RunningServerUpdateAction::LiveHandoff
-        } else if !server_supports_live_handoff(&plan.server)
-            && plan.requires_server_restart
-            && stop_unsupported
-        {
-            RunningServerUpdateAction::StopOldServer
-        } else {
-            RunningServerUpdateAction::None
-        };
-        decisions.push(RunningServerUpdateDecision { plan, action });
-    }
-
-    Ok(decisions)
+    plans
+        .into_iter()
+        .map(|plan| RunningServerUpdateDecision {
+            plan,
+            action: RunningServerUpdateAction::None,
+        })
+        .collect()
 }
 
 #[cfg(not(windows))]
@@ -1371,201 +1239,17 @@ fn mark_plain_update_stop_decisions(
 }
 
 #[cfg(not(windows))]
-fn print_running_session_update_summary(
-    plans: &[RunningServerUpdatePlan],
-    release: &ReleaseInfo,
-    options: SelfUpdateOptions,
-) {
+fn print_running_session_update_summary(plans: &[RunningServerUpdatePlan], release: &ReleaseInfo) {
     eprintln!("running herdr targets:");
     for plan in plans {
-        if options.live_handoff {
-            let capability = if server_supports_live_handoff(&plan.server) {
-                "handoff supported"
-            } else {
-                "too old for handoff"
-            };
-            eprintln!(
-                "  {}: server v{} ({})",
-                plan.label(),
-                version_label(plan.server.version.as_deref()),
-                capability
-            );
-        } else {
-            eprintln!(
-                "  {}: server v{}",
-                plan.label(),
-                version_label(plan.server.version.as_deref())
-            );
-        }
+        eprintln!(
+            "  {}: server v{}",
+            plan.label(),
+            version_label(plan.server.version.as_deref())
+        );
     }
     eprintln!("  update: {}", release.label());
     eprintln!();
-}
-
-#[cfg(not(windows))]
-fn live_handoff_running_server_for_update(
-    plan: &RunningServerUpdatePlan,
-    release: &ReleaseInfo,
-    updated_exe: &Path,
-) -> Result<(), String> {
-    eprintln!(
-        "asking {} {} to hand off live panes to the updated server...",
-        plan.target_noun(),
-        plan.label()
-    );
-    live_handoff_server_via_api_for_update_at(plan.socket_path(), updated_exe, release)?;
-    wait_for_server_handoff_at(plan.socket_path(), SERVER_HANDOFF_CONFIRM_TIMEOUT, release)?;
-    eprintln!(
-        "live handoff complete for {} {}; pane processes should still be running.",
-        plan.target_noun(),
-        plan.label()
-    );
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn runtime_matches_release(status: &crate::api::RuntimeStatus, release: &ReleaseInfo) -> bool {
-    let protocol_matches = release
-        .target_protocol
-        .is_none_or(|protocol| status.protocol == Some(protocol));
-    let version_matches = status.version.as_deref() == Some(release.label());
-    protocol_matches && version_matches
-}
-
-#[cfg(not(windows))]
-fn classify_failed_live_handoff_state_at(
-    socket_path: &Path,
-    release: &ReleaseInfo,
-) -> FailedHandoffServerState {
-    match crate::api::read_runtime_status_at(socket_path, SERVER_STOP_RESPONSE_TIMEOUT) {
-        Ok(Some(status)) if runtime_matches_release(&status, release) => {
-            FailedHandoffServerState::UpdatedServerRunning
-        }
-        Ok(Some(status)) => FailedHandoffServerState::OldServerRunning(status),
-        Ok(None) => FailedHandoffServerState::NoServerResponding,
-        Err(err) => FailedHandoffServerState::Unknown(err.to_string()),
-    }
-}
-
-#[cfg(not(windows))]
-fn prompt_to_stop_old_server_after_failed_handoff(
-    plan: &RunningServerUpdatePlan,
-    release: &ReleaseInfo,
-    status: &crate::api::RuntimeStatus,
-) -> Result<bool, String> {
-    eprintln!(
-        "live handoff failed, but {} {} is still running with your panes.",
-        plan.target_noun(),
-        plan.label()
-    );
-    eprintln!("  server: v{}", version_label(status.version.as_deref()));
-    eprintln!("  installed: {}", release.label());
-    eprintln!(
-        "you can keep using the old server, or stop it now so the next `herdr` start uses {}.",
-        release.label()
-    );
-    eprintln!("stopping the old server will exit its pane processes.");
-
-    if !io::stdin().is_terminal() {
-        eprintln!(
-            "not stopping the old server from a non-interactive update; run `{}` when you are ready.",
-            plan.stop_command()
-        );
-        return Ok(false);
-    }
-
-    loop {
-        eprint!("stop the old server now? [y/N] ");
-        io::stderr()
-            .flush()
-            .map_err(|e| format!("failed to flush prompt: {e}"))?;
-
-        let mut input = String::new();
-        let read = io::stdin()
-            .read_line(&mut input)
-            .map_err(|e| format!("failed to read prompt response: {e}"))?;
-        if read == 0 {
-            return Ok(false);
-        }
-
-        match input.trim().to_ascii_lowercase().as_str() {
-            "y" | "yes" => return Ok(true),
-            "" | "n" | "no" => return Ok(false),
-            _ => eprintln!("please answer y or n"),
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn recover_failed_live_handoff_for_update(
-    plan: &RunningServerUpdatePlan,
-    release: &ReleaseInfo,
-    error: &str,
-) -> Result<RunningServerUpdateOutcome, String> {
-    eprintln!(
-        "live handoff failed for {} {}: {error}",
-        plan.target_noun(),
-        plan.label()
-    );
-
-    match classify_failed_live_handoff_state_at(plan.socket_path(), release) {
-        FailedHandoffServerState::UpdatedServerRunning => {
-            eprintln!(
-                "the updated server is running for {} {}.",
-                plan.target_noun(),
-                plan.label()
-            );
-            Ok(RunningServerUpdateOutcome::LiveHandoffComplete)
-        }
-        FailedHandoffServerState::OldServerRunning(status) => {
-            if prompt_to_stop_old_server_after_failed_handoff(plan, release, &status)? {
-                stop_running_server_for_update(plan)?;
-                Ok(RunningServerUpdateOutcome::FailedHandoffOldServerStopped)
-            } else {
-                Ok(RunningServerUpdateOutcome::FailedHandoffOldServerKept)
-            }
-        }
-        FailedHandoffServerState::NoServerResponding => {
-            if let Some(command) = plan.attach_command() {
-                eprintln!(
-                    "no herdr server is responding for session {}. the binary was updated; run `{command}` to start {}.",
-                    plan.label(),
-                    release.label()
-                );
-            } else {
-                eprintln!(
-                    "no herdr server is responding at {}. the binary was updated; restart with the same socket override to use {}.",
-                    plan.socket_path().display(),
-                    release.label()
-                );
-            }
-            Ok(RunningServerUpdateOutcome::FailedHandoffNoServer)
-        }
-        FailedHandoffServerState::Unknown(status_error) => {
-            eprintln!(
-                "herdr could not determine server state for {} {} after the failed handoff: {status_error}",
-                plan.target_noun(),
-                plan.label()
-            );
-            eprintln!("{}", reconnect_or_stop_guidance(plan));
-            Ok(RunningServerUpdateOutcome::FailedHandoffUnknown)
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn reconnect_or_stop_guidance(plan: &RunningServerUpdatePlan) -> String {
-    if let Some(command) = plan.attach_command() {
-        format!(
-            "if `{command}` does not reconnect cleanly, stop the old server with `{}` and run `{command}` again.",
-            plan.stop_command()
-        )
-    } else {
-        format!(
-            "if reconnecting with the same socket override does not work, stop the old server with `{}`.",
-            plan.stop_command()
-        )
-    }
 }
 
 #[cfg(not(windows))]
@@ -1635,59 +1319,6 @@ fn send_server_update_method_at(
     Ok(())
 }
 
-#[cfg(all(test, unix))]
-fn live_handoff_server_via_api_at(socket_path: &Path, timeout: Duration) -> Result<(), String> {
-    use crate::api::schema::{Method, ServerLiveHandoffParams};
-
-    let params = ServerLiveHandoffParams::default();
-
-    send_server_update_method_at(
-        socket_path,
-        timeout,
-        "update:server:live-handoff",
-        Method::ServerLiveHandoff(params),
-        "server live handoff",
-    )
-}
-
-#[cfg(not(windows))]
-fn live_handoff_server_via_api_for_release_at(
-    socket_path: &Path,
-    timeout: Duration,
-    updated_exe: &Path,
-    release: &ReleaseInfo,
-) -> Result<(), String> {
-    use crate::api::schema::{Method, ServerLiveHandoffParams};
-
-    let params = ServerLiveHandoffParams {
-        import_exe: Some(updated_exe.display().to_string()),
-        expected_protocol: release.target_protocol,
-        expected_version: Some(release.label().to_string()),
-    };
-
-    send_server_update_method_at(
-        socket_path,
-        timeout,
-        "update:server:live-handoff",
-        Method::ServerLiveHandoff(params),
-        "server live handoff",
-    )
-}
-
-#[cfg(not(windows))]
-fn live_handoff_server_via_api_for_update_at(
-    socket_path: &Path,
-    updated_exe: &Path,
-    release: &ReleaseInfo,
-) -> Result<(), String> {
-    live_handoff_server_via_api_for_release_at(
-        socket_path,
-        SERVER_HANDOFF_REQUEST_TIMEOUT,
-        updated_exe,
-        release,
-    )
-}
-
 #[cfg(not(windows))]
 fn server_shutdown_confirmed_at(socket_path: &Path) -> Result<bool, String> {
     if !socket_path.exists() {
@@ -1735,60 +1366,12 @@ fn wait_for_server_shutdown_at(socket_path: &Path, timeout: Duration) -> Result<
 fn stop_running_server_for_update(plan: &RunningServerUpdatePlan) -> Result<(), String> {
     eprintln!("stopping herdr {} {}...", plan.target_noun(), plan.label());
     stop_server_via_api_at(plan.socket_path(), SERVER_STOP_RESPONSE_TIMEOUT)?;
-    wait_for_server_shutdown_at(plan.socket_path(), SERVER_HANDOFF_CONFIRM_TIMEOUT)?;
+    wait_for_server_shutdown_at(plan.socket_path(), SERVER_SHUTDOWN_CONFIRM_TIMEOUT)?;
     Ok(())
 }
 
 #[cfg(not(windows))]
-fn wait_for_server_handoff_at(
-    socket_path: &Path,
-    timeout: Duration,
-    release: &ReleaseInfo,
-) -> Result<(), String> {
-    wait_for_running_server_protocol_at(
-        socket_path,
-        timeout,
-        release.target_protocol,
-        Some(release.label()),
-    )
-}
-
-#[cfg(not(windows))]
-fn wait_for_running_server_protocol_at(
-    socket_path: &Path,
-    timeout: Duration,
-    expected_protocol: Option<u32>,
-    expected_version: Option<&str>,
-) -> Result<(), String> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Some(status) =
-            crate::api::read_runtime_status_at(socket_path, SERVER_STOP_RESPONSE_TIMEOUT)
-                .map_err(|e| format!("failed to read server status after handoff: {e}"))?
-        {
-            let protocol_matches =
-                expected_protocol.is_none_or(|protocol| status.protocol == Some(protocol));
-            let version_matches =
-                expected_version.is_none_or(|version| status.version.as_deref() == Some(version));
-            if protocol_matches && version_matches {
-                return Ok(());
-            }
-        }
-        if Instant::now() >= deadline {
-            return Err(format!(
-                "live handoff was requested, but no compatible server responded on {} after {} seconds",
-                socket_path.display(),
-                timeout.as_secs()
-            ));
-        }
-        std::thread::sleep(SERVER_SHUTDOWN_POLL_INTERVAL);
-    }
-}
-
-#[cfg(not(windows))]
 fn apply_running_session_update_decisions(
-    release: &ReleaseInfo,
-    updated_exe: &Path,
     decisions: Vec<RunningServerUpdateDecision>,
 ) -> Result<Vec<RunningSessionUpdateOutcome>, String> {
     let mut outcomes = Vec::new();
@@ -1802,14 +1385,6 @@ fn apply_running_session_update_decisions(
             RunningServerUpdateAction::StopOldServer => {
                 stop_running_server_for_update(&decision.plan)?;
                 RunningServerUpdateOutcome::Stopped
-            }
-            RunningServerUpdateAction::LiveHandoff => {
-                match live_handoff_running_server_for_update(&decision.plan, release, updated_exe) {
-                    Ok(()) => RunningServerUpdateOutcome::LiveHandoffComplete,
-                    Err(err) => {
-                        recover_failed_live_handoff_for_update(&decision.plan, release, &err)?
-                    }
-                }
             }
         };
 
@@ -1854,19 +1429,6 @@ fn print_running_session_update_outcomes(
     for outcome in outcomes {
         match outcome.outcome {
             RunningServerUpdateOutcome::CompatibleServerKept => {}
-            RunningServerUpdateOutcome::LiveHandoffComplete => {
-                if let Some(command) = &outcome.attach_command {
-                    eprintln!(
-                        "session {} was replaced; reconnect clients with `{command}`.",
-                        outcome.session_label
-                    );
-                } else {
-                    eprintln!(
-                        "server {} was replaced; reconnect using the same socket override.",
-                        outcome.session_label
-                    );
-                }
-            }
             RunningServerUpdateOutcome::RestartDeferred => {
                 eprintln!(
                     "{} {} kept running.",
@@ -1886,9 +1448,7 @@ fn print_running_session_update_outcomes(
                     ),
                 }
             }
-            RunningServerUpdateOutcome::Stopped
-            | RunningServerUpdateOutcome::FailedHandoffOldServerStopped
-            | RunningServerUpdateOutcome::FailedHandoffNoServer => {
+            RunningServerUpdateOutcome::Stopped => {
                 if let Some(command) = &outcome.attach_command {
                     eprintln!(
                         "session {} is stopped; run `{command}` again.",
@@ -1898,34 +1458,6 @@ fn print_running_session_update_outcomes(
                     eprintln!(
                         "server {} is stopped; restart it with the same socket override.",
                         outcome.session_label
-                    );
-                }
-            }
-            RunningServerUpdateOutcome::FailedHandoffOldServerKept => {
-                eprintln!(
-                    "{} {} is still running server v{}.",
-                    outcome.target_noun,
-                    outcome.session_label,
-                    version_label(outcome.server_version.as_deref())
-                );
-                eprintln!(
-                    "{}",
-                    crate::session::restart_after_update_guidance(
-                        &outcome.stop_command,
-                        outcome.attach_command.as_deref()
-                    )
-                );
-            }
-            RunningServerUpdateOutcome::FailedHandoffUnknown => {
-                if let Some(command) = &outcome.attach_command {
-                    eprintln!(
-                        "session {} state is unclear; run `{command}`, or stop the old server with `{}` if reconnect fails.",
-                        outcome.session_label, outcome.stop_command
-                    );
-                } else {
-                    eprintln!(
-                        "server {} state is unclear; reconnect with the same socket override, or stop it with `{}` if reconnect fails.",
-                        outcome.session_label, outcome.stop_command
                     );
                 }
             }
@@ -2189,7 +1721,7 @@ fn preserve_preview_channel_for_install(
 }
 
 /// Manual self-update command (`herdr update`).
-pub fn self_update(options: SelfUpdateOptions) -> Result<Version, String> {
+pub fn self_update() -> Result<Version, String> {
     if !UPSTREAM_RELEASES_ENABLED {
         return Err(SELF_UPDATE_DISABLED_MESSAGE.to_string());
     }
@@ -2253,8 +1785,6 @@ pub fn self_update(options: SelfUpdateOptions) -> Result<Version, String> {
 
     #[cfg(windows)]
     {
-        let _ = options;
-
         eprintln!(
             "installing {} with the Windows installer...",
             release.label()
@@ -2285,30 +1815,21 @@ pub fn self_update(options: SelfUpdateOptions) -> Result<Version, String> {
     {
         let running_server_plans = plan_running_server_updates(&release)?;
         let server_update_decisions =
-            confirm_running_server_update_action(running_server_plans, &release, options)?;
+            confirm_running_server_update_action(running_server_plans, &release);
 
         eprintln!("downloading {}...", release.label());
         let downloaded_update = download_update(&release)?;
         let updated_exe = downloaded_update.current_exe.clone();
         eprintln!("downloaded {}", release.label());
-        if !options.live_handoff
-            && !prompt_to_complete_plain_update(&server_update_decisions, &release)?
-        {
+        if !prompt_to_complete_plain_update(&server_update_decisions, &release)? {
             eprintln!("Herdr was not updated.");
             eprintln!("Stop running Herdr sessions when ready, then run `herdr update` again.");
             return Ok(current);
         }
         install_downloaded_update(downloaded_update)?;
         eprintln!("installed {}", release.label());
-        let server_update_decisions = if options.live_handoff {
-            server_update_decisions
-        } else {
-            mark_plain_update_stop_decisions(server_update_decisions)
-        };
         let server_update_outcomes = apply_running_session_update_decisions(
-            &release,
-            &updated_exe,
-            server_update_decisions,
+            mark_plain_update_stop_decisions(server_update_decisions),
         )?;
         print_outdated_integration_notice_with_updated_binary(&updated_exe);
 
@@ -2691,11 +2212,6 @@ mod channel_tests {
                 );
                 assert_eq!(release.notes_body, format!("{source} notes"));
                 assert_eq!(release.sha256, Some(format!("{source}-checksum")));
-                #[cfg(not(windows))]
-                assert_eq!(
-                    release.target_protocol,
-                    Some(if source == "stable" { 22 } else { 23 })
-                );
             }
         }
     }
@@ -2949,37 +2465,13 @@ mod tests {
         (running, handle)
     }
 
-    fn spawn_status_server_once(
-        path: &Path,
-        version: &str,
-        protocol: u32,
-    ) -> thread::JoinHandle<()> {
-        let listener = UnixListener::bind(path).unwrap();
-        let version = version.to_string();
-        thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = String::new();
-            BufReader::new(stream.try_clone().unwrap())
-                .read_line(&mut request)
-                .unwrap();
-            assert!(request.contains("\"method\":\"ping\""));
-            let response = format!(
-                r#"{{"id":"runtime:status","result":{{"type":"pong","version":"{version}","protocol":{protocol},"capabilities":{{"live_handoff":true}}}}}}"#
-            );
-            stream.write_all(response.as_bytes()).unwrap();
-            stream.write_all(b"\n").unwrap();
-            stream.flush().unwrap();
-        })
-    }
-
-    fn fake_release(version: &str, target_protocol: Option<u32>) -> ReleaseInfo {
+    fn fake_release(version: &str) -> ReleaseInfo {
         ReleaseInfo {
             version: Version::parse(version).unwrap(),
             identity: version.to_string(),
             channel: UpdateChannel::Stable,
             build_id: None,
             commit: None,
-            target_protocol,
             target_endpoint_generation: Some(
                 crate::protocol::endpoint::ENDPOINT_PROTOCOL_GENERATION,
             ),
@@ -3305,16 +2797,11 @@ mod tests {
     }
 
     #[test]
-    fn self_update_args_gate_live_handoff() {
+    fn self_update_args_accept_no_options() {
+        assert_eq!(parse_self_update_args(&[]), Ok(()));
         assert_eq!(
-            parse_self_update_args(&[]).unwrap(),
-            SelfUpdateOptions {
-                live_handoff: false
-            }
-        );
-        assert_eq!(
-            parse_self_update_args(&["--handoff".to_string()]).unwrap(),
-            SelfUpdateOptions { live_handoff: true }
+            parse_self_update_args(&["--help".to_string()]).unwrap_err(),
+            "usage: herdr update"
         );
         assert_eq!(
             parse_self_update_args(&["--unknown".to_string()]).unwrap_err(),
@@ -3348,7 +2835,7 @@ mod tests {
 
     #[test]
     fn update_requires_server_restart_only_without_the_endpoint_baseline() {
-        let release = fake_release("0.5.6", Some(4));
+        let release = fake_release("0.5.6");
         let compatible = crate::api::RuntimeStatus {
             version: Some("0.5.5".to_string()),
             protocol: Some(2),
@@ -3413,7 +2900,7 @@ mod tests {
             !io::stdin().is_terminal(),
             "this test relies on noninteractive test stdin"
         );
-        let release = fake_release("9.8.7", Some(77));
+        let release = fake_release("9.8.7");
         let plan = RunningServerUpdatePlan {
             target: RunningUpdateTarget {
                 name: Some("work".to_string()),
@@ -3442,14 +2929,7 @@ mod tests {
             },
         };
 
-        let decisions = confirm_running_server_update_action(
-            vec![plan],
-            &release,
-            SelfUpdateOptions {
-                live_handoff: false,
-            },
-        )
-        .unwrap();
+        let decisions = confirm_running_server_update_action(vec![plan], &release);
 
         assert_eq!(decisions.len(), 1);
         assert_eq!(decisions[0].action, RunningServerUpdateAction::None);
@@ -3552,7 +3032,7 @@ mod tests {
         fs::create_dir_all(work_client_socket.parent().unwrap()).unwrap();
         let work_client_listener = UnixListener::bind(&work_client_socket).unwrap();
 
-        let err = plan_running_server_updates(&fake_release("9.8.7", Some(77))).unwrap_err();
+        let err = plan_running_server_updates(&fake_release("9.8.7")).unwrap_err();
 
         drop(work_client_listener);
         let _ = fs::remove_dir_all(config_home);
@@ -3566,48 +3046,6 @@ mod tests {
             err.contains("herdr session stop work"),
             "unexpected error: {err}"
         );
-    }
-
-    #[test]
-    fn failed_handoff_classification_detects_updated_server() {
-        let socket_path = unique_test_socket_path("handoff-updated-status");
-        let handle = spawn_status_server_once(&socket_path, "9.8.7", 77);
-        let release = fake_release("9.8.7", Some(77));
-
-        let state = classify_failed_live_handoff_state_at(&socket_path, &release);
-
-        let _ = handle.join();
-        let _ = fs::remove_file(&socket_path);
-        assert_eq!(state, FailedHandoffServerState::UpdatedServerRunning);
-    }
-
-    #[test]
-    fn failed_handoff_classification_detects_old_server() {
-        let socket_path = unique_test_socket_path("handoff-old-status");
-        let handle = spawn_status_server_once(&socket_path, "0.6.2", 76);
-        let release = fake_release("9.8.7", Some(77));
-
-        let state = classify_failed_live_handoff_state_at(&socket_path, &release);
-
-        let _ = handle.join();
-        let _ = fs::remove_file(&socket_path);
-        match state {
-            FailedHandoffServerState::OldServerRunning(status) => {
-                assert_eq!(status.version.as_deref(), Some("0.6.2"));
-                assert_eq!(status.protocol, Some(76));
-            }
-            other => panic!("unexpected state: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn failed_handoff_classification_detects_missing_server() {
-        let socket_path = unique_test_socket_path("handoff-missing-status");
-        let release = fake_release("9.8.7", Some(77));
-
-        let state = classify_failed_live_handoff_state_at(&socket_path, &release);
-
-        assert_eq!(state, FailedHandoffServerState::NoServerResponding);
     }
 
     #[test]
@@ -3631,7 +3069,6 @@ mod tests {
             channel: UpdateChannel::Stable,
             build_id: None,
             commit: None,
-            target_protocol: Some(3),
             target_endpoint_generation: Some(
                 crate::protocol::endpoint::ENDPOINT_PROTOCOL_GENERATION,
             ),
@@ -3653,14 +3090,7 @@ mod tests {
             server,
         };
 
-        let decisions = confirm_running_server_update_action(
-            vec![plan],
-            &release,
-            SelfUpdateOptions {
-                live_handoff: false,
-            },
-        )
-        .unwrap();
+        let decisions = confirm_running_server_update_action(vec![plan], &release);
         let complete = prompt_to_complete_plain_update(&decisions, &release).unwrap();
 
         assert!(!complete);
@@ -3674,7 +3104,7 @@ mod tests {
             !io::stdin().is_terminal(),
             "this test relies on noninteractive test stdin"
         );
-        let release = fake_release("9.8.7", Some(77));
+        let release = fake_release("9.8.7");
         let plan = RunningServerUpdatePlan {
             target: RunningUpdateTarget {
                 name: Some("work".to_string()),
@@ -3702,14 +3132,7 @@ mod tests {
                 backend: None,
             },
         };
-        let decisions = confirm_running_server_update_action(
-            vec![plan],
-            &release,
-            SelfUpdateOptions {
-                live_handoff: false,
-            },
-        )
-        .unwrap();
+        let decisions = confirm_running_server_update_action(vec![plan], &release);
 
         assert!(prompt_to_complete_plain_update(&decisions, &release).unwrap());
         let decisions = mark_plain_update_stop_decisions(decisions);
@@ -3762,81 +3185,6 @@ mod tests {
         assert!(
             result.is_ok(),
             "expected stop request to succeed: {result:?}"
-        );
-    }
-
-    #[test]
-    fn live_handoff_server_via_api_sends_handoff_request() {
-        let socket_path = unique_test_socket_path("handoff-ok");
-        let listener = UnixListener::bind(&socket_path).unwrap();
-        let handle = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = String::new();
-            BufReader::new(stream.try_clone().unwrap())
-                .read_line(&mut request)
-                .unwrap();
-            assert!(request.contains("server.live_handoff"));
-            stream
-                .write_all(b"{\"id\":\"update:server:live-handoff\",\"result\":{}}\n")
-                .unwrap();
-            stream.flush().unwrap();
-        });
-
-        let result = live_handoff_server_via_api_at(&socket_path, Duration::from_millis(200));
-        let _ = handle.join();
-        let _ = fs::remove_file(&socket_path);
-        assert!(
-            result.is_ok(),
-            "expected handoff request to succeed: {result:?}"
-        );
-    }
-
-    #[test]
-    fn update_live_handoff_request_names_import_binary_and_expected_release() {
-        let socket_path = unique_test_socket_path("handoff-update-ok");
-        let listener = UnixListener::bind(&socket_path).unwrap();
-        let handle = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = String::new();
-            BufReader::new(stream.try_clone().unwrap())
-                .read_line(&mut request)
-                .unwrap();
-            let value: serde_json::Value = serde_json::from_str(&request).unwrap();
-            assert_eq!(value["method"], "server.live_handoff");
-            assert_eq!(value["params"]["import_exe"], "/tmp/herdr-new");
-            assert_eq!(value["params"]["expected_protocol"], 77);
-            assert_eq!(value["params"]["expected_version"], "9.8.7");
-            stream
-                .write_all(b"{\"id\":\"update:server:live-handoff\",\"result\":{}}\n")
-                .unwrap();
-            stream.flush().unwrap();
-        });
-        let release = ReleaseInfo {
-            version: Version::parse("9.8.7").unwrap(),
-            identity: "9.8.7".to_string(),
-            channel: UpdateChannel::Stable,
-            build_id: None,
-            commit: None,
-            target_protocol: Some(77),
-            target_endpoint_generation: Some(
-                crate::protocol::endpoint::ENDPOINT_PROTOCOL_GENERATION,
-            ),
-            download_url: "https://example.com/herdr".to_string(),
-            sha256: None,
-            notes_body: "### Changed\n- One".to_string(),
-        };
-
-        let result = live_handoff_server_via_api_for_release_at(
-            &socket_path,
-            Duration::from_millis(200),
-            Path::new("/tmp/herdr-new"),
-            &release,
-        );
-        let _ = handle.join();
-        let _ = fs::remove_file(&socket_path);
-        assert!(
-            result.is_ok(),
-            "expected handoff request to succeed: {result:?}"
         );
     }
 
@@ -3945,7 +3293,6 @@ mod tests {
         }";
         let manifest: UpdateManifest = serde_json::from_str(json).unwrap();
         assert_eq!(manifest.version, "0.2.0");
-        assert_eq!(manifest.protocol, Some(4));
         assert_eq!(manifest.endpoint_generation, Some(1));
         assert_eq!(manifest.assets.len(), 2);
         assert_eq!(
@@ -4193,7 +3540,6 @@ mod tests {
 
         assert_eq!(release.channel, UpdateChannel::Preview);
         assert_eq!(release.identity, "9.9.9-preview.2026-06-02-abcdef123456");
-        assert_eq!(release.target_protocol, Some(77));
         assert_eq!(release.sha256.as_deref(), Some("deadbeef"));
     }
 
@@ -4246,10 +3592,6 @@ mod tests {
             .expect("metadata")
             .notes_body()
             .is_empty());
-        // distribution/latest.json describes the latest released binaries, not the
-        // current unreleased checkout. Its protocol is updated by the release
-        // flow together with the release assets.
-        assert!(manifest.protocol.is_some());
         assert!(manifest.assets.len() >= 4);
         assert!(manifest.releases.contains_key(&manifest.version));
 
@@ -4344,11 +3686,8 @@ mod fork_update_tests {
 
     #[test]
     fn self_update_refuses_without_downloading() {
-        for live_handoff in [false, true] {
-            let err = self_update(SelfUpdateOptions { live_handoff })
-                .expect_err("self-update must be disabled");
-            assert_eq!(err, SELF_UPDATE_DISABLED_MESSAGE);
-        }
+        let err = self_update().expect_err("self-update must be disabled");
+        assert_eq!(err, SELF_UPDATE_DISABLED_MESSAGE);
         assert!(SELF_UPDATE_DISABLED_MESSAGE.starts_with("self-update is disabled"));
     }
 
