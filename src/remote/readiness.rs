@@ -125,9 +125,55 @@ pub(crate) fn is_fork_build(fork: Option<&str>) -> bool {
     fork == Some(crate::build_info::FORK)
 }
 
+/// Whether this fork may attach to a running server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Readiness {
+    Ready,
+    /// A fork server that has not yet decided its layout sharing; probe it again.
+    Starting,
+    Mismatch(String),
+}
+
 /// Why this fork must not attach to the running server, with what to do; `None` when it may.
-/// `herdr` is how the user runs this fork's binary on that host.
+/// A server still starting is a problem here; callers that can wait use `running_server_readiness`.
 pub(crate) fn running_server_problem(
+    expected: &ServerExpectation,
+    observed: &ObservedServer,
+    session: &str,
+    herdr: &str,
+) -> Option<String> {
+    match running_server_readiness(expected, observed, session, herdr) {
+        Readiness::Ready => None,
+        Readiness::Starting => Some(format!(
+            "the herdr-tui server running session `{session}` is still starting and has not decided on layout sharing; reconnect once it has started"
+        )),
+        Readiness::Mismatch(problem) => Some(problem),
+    }
+}
+
+/// `herdr` is how the user runs this fork's binary on that host.
+pub(crate) fn running_server_readiness(
+    expected: &ServerExpectation,
+    observed: &ObservedServer,
+    session: &str,
+    herdr: &str,
+) -> Readiness {
+    if sharing_undecided(expected, observed) {
+        return Readiness::Starting;
+    }
+    running_server_mismatch(expected, observed, session, herdr)
+        .map_or(Readiness::Ready, Readiness::Mismatch)
+}
+
+/// A marked fork build reports sharing once decided, so its absence there means "not yet".
+fn sharing_undecided(expected: &ServerExpectation, observed: &ObservedServer) -> bool {
+    expected.shared_layout
+        && observed.shared_layout.is_none()
+        && is_fork_build(observed.fork.as_deref())
+        && (!expected.core || observed.runs_on_core())
+}
+
+fn running_server_mismatch(
     expected: &ServerExpectation,
     observed: &ObservedServer,
     session: &str,
@@ -256,6 +302,41 @@ mod tests {
         let message = problem(&dev_session).unwrap();
         assert!(message.contains("hc session `default-dev`"), "{message}");
         assert!(message.contains("reads `default`"), "{message}");
+    }
+
+    #[test]
+    fn an_undecided_fork_server_is_starting_until_it_decides_on_sharing() {
+        let readiness = |shared_layout| {
+            running_server_readiness(
+                &ServerExpectation::for_remote_session("default"),
+                &ObservedServer {
+                    shared_layout,
+                    ..fork_core_server()
+                },
+                "default",
+                "herdr",
+            )
+        };
+        assert_eq!(readiness(None), Readiness::Starting);
+        let Readiness::Mismatch(message) = readiness(Some(false)) else {
+            panic!("decided-off sharing must be a mismatch");
+        };
+        assert!(message.contains("without layout sharing"), "{message}");
+        assert_eq!(readiness(Some(true)), Readiness::Ready);
+
+        let pty = ObservedServer {
+            core_backend: Some(false),
+            backend_kind: Some("pty".into()),
+            shared_layout: None,
+            ..fork_core_server()
+        };
+        assert!(problem(&pty).unwrap().contains("runs panes on pty"));
+        let message = problem(&ObservedServer {
+            shared_layout: None,
+            ..fork_core_server()
+        })
+        .unwrap();
+        assert!(message.contains("still starting"), "{message}");
     }
 
     #[test]

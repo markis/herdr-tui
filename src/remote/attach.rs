@@ -42,6 +42,7 @@ const SSH_DIAGNOSTIC_OUTPUT_LIMIT: usize = 256 * 1024;
 const NONINTERACTIVE_SSH_STDERR_LIMIT: usize = 16 * 1024;
 const BRIDGE_FAILURE_REPORT_TIMEOUT: Duration = Duration::from_secs(1);
 const REMOTE_SERVER_SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const REMOTE_SERVER_START_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const CURRENT_PROTOCOL: u32 = crate::protocol::PROTOCOL_VERSION;
 const STABLE_UPDATE_MANIFEST_URL: &str = "https://herdr.dev/latest.json";
 const PREVIEW_UPDATE_MANIFEST_URL: &str = "https://herdr.dev/preview.json";
@@ -2451,7 +2452,36 @@ fn confirm_remote_install_with_running_server(
     Ok(true)
 }
 
+/// The remote server's status once it is past start-up, probing again while a fork server has
+/// not yet decided on layout sharing.
 fn remote_server_status(
+    ssh: &RemoteSsh,
+    remote_herdr: &RemoteHerdr,
+    require_surface_interest: bool,
+) -> io::Result<RemoteServerStatus> {
+    let expected = super::readiness::ServerExpectation::for_remote_session(&ssh.session_name);
+    let deadline = Instant::now() + super::host::CORE_SERVER_START_TIMEOUT;
+    loop {
+        let status = probe_remote_server_status(ssh, remote_herdr, require_surface_interest)?;
+        let starting = matches!(
+            &status,
+            RemoteServerStatus::Running { observed, .. }
+                if super::readiness::running_server_readiness(
+                    &expected,
+                    observed,
+                    &ssh.session_name,
+                    remote_herdr.executable.display(),
+                ) == super::readiness::Readiness::Starting
+        );
+        if !starting || Instant::now() >= deadline {
+            return Ok(status);
+        }
+        tracing::debug!(target = %ssh.target(), "remote herdr server is still starting; probing again");
+        thread::sleep(REMOTE_SERVER_START_POLL_INTERVAL);
+    }
+}
+
+fn probe_remote_server_status(
     ssh: &RemoteSsh,
     remote_herdr: &RemoteHerdr,
     require_surface_interest: bool,

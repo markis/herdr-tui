@@ -215,7 +215,11 @@ case "$script" in
     *'status server --json'*)
         if [ "$FAKE_SERVER" = upstream ]; then
             echo "{\"running\":true,\"version\":\"0.9.5\",\"capabilities\":{$caps}}"
+        elif [ "$FAKE_SERVER" = fork-starting ] && [ ! -f "$FAKE_ROOT/sharing-decided" ]; then
+            touch "$FAKE_ROOT/sharing-decided"; echo starting >>"$FAKE_ROOT/probes"
+            echo "{\"running\":true,\"version\":\"0.9.5\",\"capabilities\":{$caps,\"build\":{\"fork\":\"herdr-tui\",\"commit\":\"0000stale000\"},\"core_backend\":true},\"backend\":{\"kind\":\"core\",\"core_session\":\"default\"}}"
         else
+            echo decided >>"$FAKE_ROOT/probes"
             echo "{\"running\":true,\"version\":\"0.9.5\",\"capabilities\":{$caps,\"build\":{\"fork\":\"herdr-tui\",\"commit\":\"0000stale000\"},\"core_backend\":true,\"shared_layout\":true},\"backend\":{\"kind\":\"core\",\"core_session\":\"default\"}}"
         fi ;;
     *'server stop'*) echo stop >>"$FAKE_ROOT/actions" ;;
@@ -234,6 +238,7 @@ struct ReadinessRun {
     output: String,
     actions: String,
     start_command: String,
+    probes: String,
     success: bool,
 }
 
@@ -333,6 +338,7 @@ fn remote_readiness(binary: &str, server: &str) -> ReadinessRun {
         output,
         actions: read("actions"),
         start_command: read("start-command"),
+        probes: read("probes"),
         success: status.success(),
     };
     drop(cleanup);
@@ -381,6 +387,19 @@ fn a_fork_remote_is_accepted_and_its_bridge_forces_core_sharing_and_session() {
         "{}",
         run.start_command
     );
+}
+
+#[test]
+fn a_fork_server_still_deciding_on_sharing_is_probed_again_and_not_reported_as_a_mismatch() {
+    let run = remote_readiness("fork", "fork-starting");
+    assert_eq!(run.actions, "start\n", "{}", run.output);
+    assert!(
+        run.probes.starts_with("starting\ndecided\n"),
+        "{}",
+        run.probes
+    );
+    assert!(!run.output.contains("layout sharing"), "{}", run.output);
+    assert!(!run.output.contains("server detach"), "{}", run.output);
 }
 
 #[test]

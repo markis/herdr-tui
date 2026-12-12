@@ -88,18 +88,18 @@ fn default_capabilities() -> Option<ServerCapabilities> {
     })
 }
 
-/// The backend and sharing are chosen after the API socket binds, so they are read per request.
+/// Sharing is decided after the API socket binds, so it is read per request and omitted until then.
 fn with_runtime_facts(capabilities: Option<ServerCapabilities>) -> Option<ServerCapabilities> {
     #[cfg(unix)]
     let (core_backend, shared_layout) = (
         crate::core_backend::enabled(),
-        crate::core_backend::shared_layout_active(),
+        crate::core_backend::shared_layout_state(),
     );
     #[cfg(not(unix))]
-    let (core_backend, shared_layout) = (false, false);
+    let (core_backend, shared_layout) = (false, Some(false));
     capabilities.map(|capabilities| ServerCapabilities {
         core_backend: Some(core_backend),
-        shared_layout: Some(shared_layout),
+        shared_layout,
         ..capabilities
     })
 }

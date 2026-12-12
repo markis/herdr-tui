@@ -17,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
         mpsc as std_mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -138,15 +138,33 @@ pub(crate) fn required() -> bool {
     bool_override(std::env::var_os(REQUIRED_ENV_VAR).as_deref()) == Some(true)
 }
 
-static SHARED_LAYOUT: AtomicBool = AtomicBool::new(false);
+const SHARED_LAYOUT_UNDECIDED: u8 = 0;
+const SHARED_LAYOUT_OFF: u8 = 1;
+const SHARED_LAYOUT_ON: u8 = 2;
+
+static SHARED_LAYOUT: AtomicU8 = AtomicU8::new(SHARED_LAYOUT_UNDECIDED);
 
 /// Records whether the server keeps its workspaces in the shared document.
 pub(crate) fn note_shared_layout(active: bool) {
-    SHARED_LAYOUT.store(active, Ordering::Relaxed);
+    let state = if active {
+        SHARED_LAYOUT_ON
+    } else {
+        SHARED_LAYOUT_OFF
+    };
+    SHARED_LAYOUT.store(state, Ordering::Relaxed);
 }
 
-pub(crate) fn shared_layout_active() -> bool {
-    SHARED_LAYOUT.load(Ordering::Relaxed)
+/// `None` until the app has decided, which happens after the API socket already answers.
+pub(crate) fn shared_layout_state() -> Option<bool> {
+    shared_layout_from_state(SHARED_LAYOUT.load(Ordering::Relaxed))
+}
+
+fn shared_layout_from_state(state: u8) -> Option<bool> {
+    match state {
+        SHARED_LAYOUT_OFF => Some(false),
+        SHARED_LAYOUT_ON => Some(true),
+        _ => None,
+    }
 }
 
 /// The herdr-core binary this process would use, if any.
@@ -1857,6 +1875,13 @@ mod tests {
         assert!(!share_layout_from(Some(OsStr::new("0")), true));
         assert!(share_layout_from(Some(OsStr::new("yes")), true));
         assert!(!share_layout_from(Some(OsStr::new("")), false));
+    }
+
+    #[test]
+    fn shared_layout_is_unknown_until_the_app_decides() {
+        assert_eq!(shared_layout_from_state(SHARED_LAYOUT_UNDECIDED), None);
+        assert_eq!(shared_layout_from_state(SHARED_LAYOUT_OFF), Some(false));
+        assert_eq!(shared_layout_from_state(SHARED_LAYOUT_ON), Some(true));
     }
 
     struct Pane {

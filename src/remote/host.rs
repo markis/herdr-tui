@@ -40,7 +40,7 @@ pub(crate) fn run_remote_client_bridge(args: &[String]) -> io::Result<()> {
 const SERVER_START_TIMEOUT: Duration = Duration::from_secs(5);
 // A core-backed first start may launch core (30 s call timeout) and restore the shared layout
 // before it binds the client socket.
-const CORE_SERVER_START_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const CORE_SERVER_START_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn ensure_remote_server_running() -> io::Result<()> {
     let socket_path = crate::server::socket_paths::client_socket_path();

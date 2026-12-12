@@ -190,11 +190,20 @@ fn print_build(capabilities: Option<&crate::api::schema::ServerCapabilities>, in
         Some(build) => println!("{indent}build: {} {}", build.fork, build.commit),
         None => println!("{indent}build: not herdr-tui"),
     }
-    if let Some(shared) = capabilities.shared_layout {
-        println!(
-            "{indent}shared_layout: {}",
-            if shared { "on" } else { "off" }
-        );
+    if let Some(label) = shared_layout_label(capabilities) {
+        println!("{indent}shared_layout: {label}");
+    }
+}
+
+/// A fork server omits sharing until it has decided; other servers never report it.
+fn shared_layout_label(
+    capabilities: &crate::api::schema::ServerCapabilities,
+) -> Option<&'static str> {
+    match (capabilities.shared_layout, &capabilities.build) {
+        (Some(true), _) => Some("on"),
+        (Some(false), _) => Some("off"),
+        (None, Some(_)) => Some("starting"),
+        (None, None) => None,
     }
 }
 
@@ -521,5 +530,39 @@ mod tests {
 
         assert_eq!(restart_needed_bool(&server), Some(true));
         assert_eq!(server_binary_stale_bool(&server), Some(false));
+    }
+
+    #[test]
+    fn shared_layout_is_omitted_and_starting_until_the_server_decides() {
+        for (shared_layout, json, label) in [
+            (None, serde_json::Value::Null, "starting"),
+            (Some(false), serde_json::json!(false), "off"),
+            (Some(true), serde_json::json!(true), "on"),
+        ] {
+            let capabilities = crate::api::schema::ServerCapabilities {
+                build: Some(crate::build_info::identity()),
+                core_backend: Some(true),
+                shared_layout,
+                ..Default::default()
+            };
+            assert_eq!(shared_layout_label(&capabilities), Some(label));
+            let server = ServerRuntimeStatus::Running {
+                version: Some("test".into()),
+                protocol: Some(crate::protocol::PROTOCOL_VERSION),
+                capabilities: Some(capabilities),
+                backend: None,
+            };
+            let value = serde_json::to_value(server_status_json(&server)).unwrap();
+            assert_eq!(value["capabilities"]["shared_layout"], json);
+            assert_eq!(
+                value["capabilities"]
+                    .as_object()
+                    .unwrap()
+                    .contains_key("shared_layout"),
+                shared_layout.is_some()
+            );
+        }
+        let upstream = crate::api::schema::ServerCapabilities::default();
+        assert_eq!(shared_layout_label(&upstream), None);
     }
 }
