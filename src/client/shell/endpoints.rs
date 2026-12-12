@@ -24,6 +24,8 @@ pub(crate) struct ClientShellEndpoint {
     pub(crate) methods: Option<HashSet<String>>,
     /// The server's live terminals that no pane shows, when it sends them.
     pub(crate) unplaced_terminals: Option<crate::protocol::endpoint::EndpointUnplacedTerminals>,
+    /// What herdr-core says about this machine, from the saved catalog.
+    pub(crate) core_machine: super::machine_diagnostics::CoreMachineFacts,
 }
 
 pub(super) struct MachineHit {
@@ -92,6 +94,7 @@ impl ClientShellState {
                 methods: previous.and_then(|endpoint| endpoint.methods.clone()),
                 unplaced_terminals: previous
                     .and_then(|endpoint| endpoint.unplaced_terminals.clone()),
+                core_machine: super::machine_diagnostics::CoreMachineFacts::of(profile),
             });
         }
 
@@ -747,5 +750,6 @@ pub(super) fn local_endpoint() -> ClientShellEndpoint {
         agent_view_projection_supported: false,
         methods: None,
         unplaced_terminals: None,
+        core_machine: Default::default(),
     }
 }

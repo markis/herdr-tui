@@ -6,23 +6,52 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 
 use super::ProfileId;
+use crate::core_machines::CoreMachine;
 
-const CATALOG_VERSION: u32 = 1;
+const CATALOG_VERSION: u32 = 2;
+/// Version 1 files load and are rewritten as version 2, with the original kept beside them.
+const LEGACY_CATALOG_VERSION: u32 = 1;
 const SELECTION_VERSION: u32 = 1;
 const MAX_CATALOG_BYTES: u64 = 64 * 1024;
 const MAX_PROFILES: usize = 64;
 pub(crate) const MAX_LABEL_BYTES: usize = 128;
 const MAX_TARGET_BYTES: usize = 1024;
+const MAX_CORE_TEXT_BYTES: usize = 1024;
 static NEXT_TEMP_FILE: AtomicU64 = AtomicU64::new(1);
+
+/// The herdr-core machine a profile stands for, on the core named by the catalog's `core_id`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CoreMachineLink {
+    pub(crate) id: String,
+    pub(crate) name: String,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SavedSshEndpoint {
     pub(crate) id: ProfileId,
+    /// For a linked profile, a cache of the core machine's name.
     pub(crate) label: String,
     pub(crate) target: String,
     pub(crate) session: String,
     pub(crate) enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) core: Option<CoreMachineLink>,
+    /// Why linking to a core machine failed; such a profile is not retried automatically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) core_unlinked: Option<String>,
+    /// herdr has not prepared this machine yet; it stays disabled until it is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) needs_setup: bool,
+    /// Why herdr's preparation of the machine last failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) setup_error: Option<String>,
+    /// Core's line state as the local server last saw it (`connected`, `needs_login`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) core_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) core_why: Option<String>,
 }
 
 impl SavedSshEndpoint {
@@ -37,9 +66,59 @@ impl SavedSshEndpoint {
             target: target.into(),
             session: session.into(),
             enabled: true,
+            core: None,
+            core_unlinked: None,
+            needs_setup: false,
+            setup_error: None,
+            core_state: None,
+            core_why: None,
         };
         profile.validate()?;
         Ok(profile)
+    }
+
+    /// A profile for a core machine herdr has not prepared: disabled until set up.
+    fn from_core(machine: &CoreMachine) -> Result<Self, String> {
+        let mut profile = Self::new(&machine.name, &machine.target, machine.herdr_session())?;
+        profile.enabled = false;
+        profile.needs_setup = true;
+        profile.link(machine);
+        profile.validate()?;
+        Ok(profile)
+    }
+
+    fn link(&mut self, machine: &CoreMachine) {
+        self.core = Some(CoreMachineLink {
+            id: machine.id.clone(),
+            name: machine.name.clone(),
+        });
+        self.core_unlinked = None;
+        self.observe(machine);
+    }
+
+    /// Takes core's name, target, session and line state; keeps what does not validate.
+    fn observe(&mut self, machine: &CoreMachine) {
+        let mut next = self.clone();
+        if let Some(link) = next.core.as_mut() {
+            link.name = machine.name.clone();
+        }
+        next.label = machine.name.clone();
+        next.target = machine.target.clone();
+        next.session = machine.herdr_session().to_owned();
+        if next.validate().is_err() {
+            next = self.clone();
+        }
+        if let Some(state) = &machine.state {
+            next.core_state = Some(bounded_text(state));
+            next.core_why = machine.why.as_deref().map(bounded_text);
+        }
+        *self = next;
+    }
+
+    pub(crate) fn core_machine_state(&self) -> Option<crate::core_machines::CoreMachineState> {
+        self.core_state
+            .as_deref()
+            .map(crate::core_machines::CoreMachineState::parse)
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -67,14 +146,71 @@ impl SavedSshEndpoint {
             return Err("SSH target must not contain a password".into());
         }
         crate::session::validate_name(&self.session)?;
+        if let Some(link) = &self.core {
+            for value in [&link.id, &link.name] {
+                if value.is_empty()
+                    || value.len() > MAX_LABEL_BYTES
+                    || value.chars().any(char::is_control)
+                {
+                    return Err("core machine link must be a short single-line id and name".into());
+                }
+            }
+        }
+        for value in [
+            &self.core_unlinked,
+            &self.setup_error,
+            &self.core_state,
+            &self.core_why,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if value.len() > MAX_CORE_TEXT_BYTES {
+                return Err(format!(
+                    "machine status text must be at most {MAX_CORE_TEXT_BYTES} bytes"
+                ));
+            }
+        }
+        if self.needs_setup && self.enabled {
+            return Err("a machine herdr has not set up cannot be enabled".into());
+        }
         Ok(())
     }
+}
+
+/// Status text from core or ssh, kept to one bounded line.
+pub(crate) fn bounded_text(text: &str) -> String {
+    let mut line = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>();
+    if line.len() > MAX_CORE_TEXT_BYTES {
+        let mut end = MAX_CORE_TEXT_BYTES;
+        while !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        line.truncate(end);
+    }
+    line
+}
+
+/// A profile that needs a core machine created for it during migration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CoreAddRequest {
+    pub(crate) profile: ProfileId,
+    pub(crate) target: String,
+    pub(crate) name: Option<String>,
+    /// `None` for the default session.
+    pub(crate) session: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct EndpointCatalog {
     version: u32,
+    /// The local herdr-core whose machines the profiles link to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) core_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) selected_profile: Option<ProfileId>,
     #[serde(default)]
@@ -92,6 +228,7 @@ impl Default for EndpointCatalog {
     fn default() -> Self {
         Self {
             version: CATALOG_VERSION,
+            core_id: None,
             selected_profile: None,
             ssh: Vec::new(),
         }
@@ -236,10 +373,207 @@ impl EndpointCatalog {
         let Some(profile) = self.ssh.iter_mut().find(|profile| &profile.id == id) else {
             return false;
         };
+        if enabled && profile.needs_setup {
+            return false;
+        }
         profile.enabled = enabled;
         if !enabled && self.selected_profile.as_ref() == Some(id) {
             self.selected_profile = None;
         }
+        true
+    }
+
+    /// Migration: links each profile that is neither linked nor failed to the core machine with
+    /// its target and session, else asks `add` to create one (`None` leaves it pending).
+    /// A failed add is recorded on the profile. Returns the machines `add` created.
+    pub(crate) fn link_to_core(
+        &mut self,
+        machines: &[CoreMachine],
+        mut add: impl FnMut(&CoreAddRequest) -> Option<Result<CoreMachine, String>>,
+    ) -> Vec<CoreMachine> {
+        let mut taken = self
+            .ssh
+            .iter()
+            .filter_map(|profile| profile.core.as_ref().map(|link| link.id.clone()))
+            .collect::<HashSet<_>>();
+        let mut added: Vec<CoreMachine> = Vec::new();
+        for index in 0..self.ssh.len() {
+            let profile = self.ssh[index].clone();
+            if profile.core.is_some() || profile.core_unlinked.is_some() {
+                continue;
+            }
+            let found = machines
+                .iter()
+                .chain(added.iter())
+                .find(|machine| {
+                    !taken.contains(&machine.id)
+                        && machine.target == profile.target
+                        && machine.herdr_session() == profile.session
+                })
+                .cloned();
+            let machine = match found {
+                Some(machine) => machine,
+                None => {
+                    let request = CoreAddRequest {
+                        profile: profile.id.clone(),
+                        target: profile.target.clone(),
+                        name: crate::core_machines::core_name_from_label(&profile.label),
+                        session: (profile.session != crate::session::DEFAULT_SESSION_NAME)
+                            .then(|| profile.session.clone()),
+                    };
+                    match add(&request) {
+                        None => continue,
+                        Some(Ok(machine)) => {
+                            added.push(machine.clone());
+                            machine
+                        }
+                        Some(Err(reason)) => {
+                            self.ssh[index].core_unlinked = Some(bounded_text(&reason));
+                            continue;
+                        }
+                    }
+                }
+            };
+            taken.insert(machine.id.clone());
+            self.ssh[index].link(&machine);
+        }
+        added
+    }
+
+    /// Follows core's list: linked profiles take core's name, target, session and state; a
+    /// profile whose machine is gone is dropped; a machine the SSH bridge can reach and no
+    /// profile names arrives "not set up". Returns the dropped profiles.
+    pub(crate) fn apply_core_list(&mut self, machines: &[CoreMachine]) -> Vec<SavedSshEndpoint> {
+        let mut removed = Vec::new();
+        self.ssh.retain(|profile| match &profile.core {
+            Some(link) if !machines.iter().any(|machine| machine.id == link.id) => {
+                removed.push(profile.clone());
+                false
+            }
+            _ => true,
+        });
+        if self
+            .selected_profile
+            .as_ref()
+            .is_some_and(|selected| removed.iter().any(|profile| &profile.id == selected))
+        {
+            self.selected_profile = None;
+        }
+        for profile in &mut self.ssh {
+            let Some(link) = &profile.core else {
+                continue;
+            };
+            if let Some(machine) = machines.iter().find(|machine| machine.id == link.id) {
+                profile.observe(machine);
+            }
+        }
+        for machine in machines {
+            if !machine.bridgeable() || machine.temporary || self.linked(&machine.id).is_some() {
+                continue;
+            }
+            if self.ssh.len() >= MAX_PROFILES {
+                break;
+            }
+            match SavedSshEndpoint::from_core(machine) {
+                Ok(profile) => self.ssh.push(profile),
+                Err(error) => tracing::debug!(
+                    machine = machine.name,
+                    %error,
+                    "core machine cannot be a saved SSH machine"
+                ),
+            }
+        }
+        removed
+    }
+
+    /// The profile linked to a core machine id.
+    pub(crate) fn linked(&self, core_id: &str) -> Option<&SavedSshEndpoint> {
+        self.ssh
+            .iter()
+            .find(|profile| profile.core.as_ref().is_some_and(|link| link.id == core_id))
+    }
+
+    /// Saves a machine `herdr machine add` put in core, reusing the profile the server may have
+    /// made for it meanwhile. A failed herdr setup saves it disabled with the error.
+    pub(crate) fn save_core_machine(
+        &mut self,
+        machine: &CoreMachine,
+        setup_error: Option<&str>,
+    ) -> Result<ProfileId, String> {
+        let existing = self.ssh.iter().position(|profile| {
+            profile
+                .core
+                .as_ref()
+                .is_some_and(|link| link.id == machine.id)
+        });
+        let mut profile = match existing {
+            Some(index) => self.ssh[index].clone(),
+            None => {
+                if self.ssh.len() >= MAX_PROFILES {
+                    return Err(format!("at most {MAX_PROFILES} SSH endpoints can be saved"));
+                }
+                SavedSshEndpoint::new(&machine.name, &machine.target, machine.herdr_session())?
+            }
+        };
+        profile.link(machine);
+        profile.needs_setup = setup_error.is_some();
+        profile.enabled = setup_error.is_none();
+        profile.setup_error = setup_error.map(bounded_text);
+        profile.validate()?;
+        let id = profile.id.clone();
+        match existing {
+            Some(index) => self.ssh[index] = profile,
+            None => self.ssh.push(profile),
+        }
+        if setup_error.is_some() && self.selected_profile.as_ref() == Some(&id) {
+            self.selected_profile = None;
+        }
+        Ok(id)
+    }
+
+    /// Records the outcome of herdr's own preparation of a saved machine.
+    pub(crate) fn record_setup(&mut self, id: &ProfileId, error: Option<&str>) -> bool {
+        let Some(profile) = self.ssh.iter_mut().find(|profile| &profile.id == id) else {
+            return false;
+        };
+        profile.needs_setup = error.is_some();
+        profile.setup_error = error.map(bounded_text);
+        profile.enabled = error.is_none();
+        if error.is_some() && self.selected_profile.as_ref() == Some(id) {
+            self.selected_profile = None;
+        }
+        true
+    }
+
+    /// Keeps a linked profile but forgets herdr's setup, as for a machine added elsewhere.
+    pub(crate) fn forget_setup(&mut self, id: &ProfileId) -> bool {
+        let Some(profile) = self.ssh.iter_mut().find(|profile| &profile.id == id) else {
+            return false;
+        };
+        profile.needs_setup = true;
+        profile.enabled = false;
+        profile.setup_error = None;
+        if self.selected_profile.as_ref() == Some(id) {
+            self.selected_profile = None;
+        }
+        true
+    }
+
+    /// Takes a core reply (rename) for a linked profile.
+    pub(crate) fn observe_core_machine(&mut self, id: &ProfileId, machine: &CoreMachine) -> bool {
+        let Some(profile) = self.ssh.iter_mut().find(|profile| &profile.id == id) else {
+            return false;
+        };
+        profile.observe(machine);
+        true
+    }
+
+    /// Lets the next sync try linking a profile whose link failed.
+    pub(crate) fn retry_link(&mut self, id: &ProfileId) -> bool {
+        let Some(profile) = self.ssh.iter_mut().find(|profile| &profile.id == id) else {
+            return false;
+        };
+        profile.core_unlinked = None;
         true
     }
 
@@ -254,6 +588,11 @@ impl EndpointCatalog {
             return Err(format!(
                 "endpoint catalog contains more than {MAX_PROFILES} SSH profiles"
             ));
+        }
+        if self.core_id.as_ref().is_some_and(|id| {
+            id.is_empty() || id.len() > MAX_LABEL_BYTES || id.chars().any(char::is_control)
+        }) {
+            return Err("endpoint catalog has an invalid core id".into());
         }
         let mut ids = HashSet::new();
         for profile in &self.ssh {
@@ -273,7 +612,7 @@ impl EndpointCatalog {
         Ok(())
     }
 
-    fn load_from_path(path: &Path) -> Result<Self, String> {
+    pub(crate) fn load_from_path(path: &Path) -> Result<Self, String> {
         let file = match std::fs::File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
@@ -297,18 +636,62 @@ impl EndpointCatalog {
         if content.len() as u64 > MAX_CATALOG_BYTES {
             return Err("endpoint catalog exceeds the storage limit".into());
         }
-        let catalog: Self = serde_json::from_str(&content)
+        Self::parse(&content)
+    }
+
+    fn parse(content: &str) -> Result<Self, String> {
+        let mut catalog: Self = serde_json::from_str(content)
             .map_err(|error| format!("stored endpoint catalog is invalid: {error}"))?;
+        if catalog.version == LEGACY_CATALOG_VERSION {
+            if catalog.core_id.is_some()
+                || catalog.ssh.iter().any(|profile| {
+                    profile.core.is_some()
+                        || profile.core_unlinked.is_some()
+                        || profile.needs_setup
+                        || profile.setup_error.is_some()
+                        || profile.core_state.is_some()
+                        || profile.core_why.is_some()
+                })
+            {
+                return Err("version 1 endpoint catalog has version 2 fields".into());
+            }
+            catalog.version = CATALOG_VERSION;
+        }
         catalog.validate()?;
         Ok(catalog)
     }
 
-    fn store_to_path(&self, path: &Path) -> Result<(), String> {
+    pub(crate) fn store_to_path(&self, path: &Path) -> Result<(), String> {
         self.validate()?;
         let content = serde_json::to_vec_pretty(self)
             .map_err(|error| format!("failed to encode endpoint catalog: {error}"))?;
+        keep_legacy_catalog(path)?;
         store_private_json(path, &content, "endpoint catalog")
     }
+}
+
+/// Before the first version 2 write, copies a version 1 file to `<name>.v1` unless one exists.
+fn keep_legacy_catalog(path: &Path) -> Result<(), String> {
+    #[derive(Deserialize)]
+    struct Version {
+        version: u32,
+    }
+    let Ok(content) = std::fs::read(path) else {
+        return Ok(());
+    };
+    let legacy = serde_json::from_slice::<Version>(&content)
+        .is_ok_and(|stored| stored.version == LEGACY_CATALOG_VERSION);
+    let backup = legacy_backup_path(path);
+    if !legacy || backup.exists() {
+        return Ok(());
+    }
+    store_private_json(&backup, &content, "version 1 endpoint catalog backup")
+}
+
+pub(crate) fn legacy_backup_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".v1");
+    path.with_file_name(name)
 }
 
 fn load_selection_from_path(path: &Path) -> Result<Option<EndpointSelection>, String> {
@@ -578,5 +961,194 @@ mod tests {
             ..EndpointCatalog::default()
         };
         assert!(catalog.validate().is_err());
+    }
+
+    const V1_FIXTURE: &str = r#"{
+      "version": 1,
+      "selected_profile": "0123456789abcdef0123456789abcdef",
+      "ssh": [
+        {"id": "0123456789abcdef0123456789abcdef", "label": "Box", "target": "can@box", "session": "default", "enabled": true},
+        {"id": "11111111111111111111111111111111", "label": "build/agents", "target": "build", "session": "agents", "enabled": true},
+        {"id": "22222222222222222222222222222222", "label": "Lab", "target": "lab", "session": "default", "enabled": false}
+      ]
+    }"#;
+
+    fn core_machine(id: &str, name: &str, target: &str, session: Option<&str>) -> CoreMachine {
+        CoreMachine {
+            id: id.into(),
+            name: name.into(),
+            target: target.into(),
+            via: false,
+            temporary: false,
+            session: session.map(str::to_owned),
+            network: false,
+            state: Some("connected".into()),
+            why: None,
+            version: Some("0.1.23".into()),
+        }
+    }
+
+    #[test]
+    fn version_1_migrates_by_matching_adding_and_recording_failures() {
+        let mut catalog = EndpointCatalog::parse(V1_FIXTURE).unwrap();
+        assert_eq!(catalog.version, CATALOG_VERSION);
+        let listed = [core_machine("m1", "box", "can@box", None)];
+        let mut requests = Vec::new();
+        let added = catalog.link_to_core(&listed, |request| {
+            requests.push(request.clone());
+            Some(match request.target.as_str() {
+                "build" => Ok(core_machine("m2", "build-agents", "build", Some("agents"))),
+                _ => Err("cannot reach lab: herdr-core is not installed here (hc_missing)".into()),
+            })
+        });
+
+        // Match: same target and session, profile id and selection kept, label follows core.
+        let matched = &catalog.ssh[0];
+        assert_eq!(matched.id.as_str(), "0123456789abcdef0123456789abcdef");
+        assert_eq!(matched.core.as_ref().unwrap().id, "m1");
+        assert_eq!(matched.label, "box");
+        assert_eq!(
+            catalog.selected_profile.as_ref().map(ProfileId::as_str),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        // Add: a core-valid name and the non-default session go to core.
+        assert_eq!(
+            requests[0],
+            CoreAddRequest {
+                profile: catalog.ssh[1].id.clone(),
+                target: "build".into(),
+                name: Some("build-agents".into()),
+                session: Some("agents".into()),
+            }
+        );
+        assert_eq!(added.len(), 1);
+        assert_eq!(catalog.ssh[1].core.as_ref().unwrap().id, "m2");
+        assert!(catalog.ssh[1].enabled);
+        // Add fails: kept unlinked with the reason, never retried by a later pass.
+        let lab = &catalog.ssh[2];
+        assert!(lab.core.is_none() && !lab.enabled);
+        assert!(lab.core_unlinked.as_deref().unwrap().contains("hc_missing"));
+        assert!(catalog
+            .link_to_core(&listed, |_| panic!("a recorded failure is not retried"))
+            .is_empty());
+        assert_eq!(requests.len(), 2);
+        catalog.validate().unwrap();
+    }
+
+    #[test]
+    fn a_version_2_catalog_loads_unchanged_and_needs_no_core_calls() {
+        let mut catalog = EndpointCatalog {
+            core_id: Some("local-core".into()),
+            ..EndpointCatalog::default()
+        };
+        let machine = core_machine("m1", "box", "can@box", None);
+        catalog.save_core_machine(&machine, None).unwrap();
+        let encoded = serde_json::to_string(&catalog).unwrap();
+        assert!(encoded.contains(r#""version":2"#), "{encoded}");
+        let mut loaded = EndpointCatalog::parse(&encoded).unwrap();
+        assert_eq!(loaded, catalog);
+        assert!(loaded
+            .link_to_core(&[machine], |_| panic!(
+                "linked profiles are not added again"
+            ))
+            .is_empty());
+        assert_eq!(loaded, catalog);
+    }
+
+    #[test]
+    fn the_first_version_2_write_keeps_the_version_1_file_beside_it() {
+        let path = path("legacy-backup");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, V1_FIXTURE).unwrap();
+        let mut catalog = EndpointCatalog::load_from_path(&path).unwrap();
+        catalog.core_id = Some("local-core".into());
+        catalog.store_to_path(&path).unwrap();
+        catalog.store_to_path(&path).unwrap();
+
+        let backup = legacy_backup_path(&path);
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), V1_FIXTURE);
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("\"version\": 2"));
+        assert_eq!(EndpointCatalog::load_from_path(&path).unwrap(), catalog);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn version_1_files_cannot_carry_version_2_fields() {
+        let error = EndpointCatalog::parse(
+            r#"{"version": 1, "ssh": [{"id": "0123456789abcdef0123456789abcdef", "label": "Box",
+                "target": "box", "session": "default", "enabled": true,
+                "core": {"id": "m1", "name": "box"}}]}"#,
+        )
+        .unwrap_err();
+        assert!(error.contains("version 2 fields"), "{error}");
+        assert!(EndpointCatalog::parse(r#"{"version": 3, "ssh": []}"#).is_err());
+    }
+
+    #[test]
+    fn a_machine_herdr_has_not_set_up_stays_disabled_until_setup_succeeds() {
+        let mut catalog = EndpointCatalog::default();
+        let machine = core_machine("m1", "box", "can@box", None);
+        catalog.apply_core_list(std::slice::from_ref(&machine));
+        let id = catalog.ssh[0].id.clone();
+        assert!(catalog.ssh[0].needs_setup && !catalog.ssh[0].enabled);
+        assert!(!catalog.set_enabled(&id, true), "enable is refused");
+        assert!(!catalog.select_ssh(&id));
+        assert!(catalog.set_enabled(&id, false));
+
+        assert!(catalog.record_setup(&id, Some("remote herdr is missing")));
+        assert!(catalog.ssh[0].needs_setup);
+        assert!(catalog.record_setup(&id, None));
+        assert!(catalog.ssh[0].enabled && !catalog.ssh[0].needs_setup);
+        assert!(catalog.select_ssh(&id));
+
+        // Disable and enable are herdr's alone: the link and core state stay as they were.
+        let link = catalog.ssh[0].core.clone();
+        assert!(catalog.set_enabled(&id, false));
+        assert!(catalog.set_enabled(&id, true));
+        assert_eq!(catalog.ssh[0].core, link);
+        assert_eq!(catalog.ssh[0].core_state.as_deref(), Some("connected"));
+
+        assert!(catalog.forget_setup(&id));
+        assert!(catalog.ssh[0].needs_setup && catalog.selected_profile.is_none());
+        assert_eq!(catalog.ssh[0].core, link);
+    }
+
+    #[test]
+    fn a_save_after_the_server_saw_the_machine_reuses_its_profile() {
+        let mut catalog = EndpointCatalog::default();
+        let machine = core_machine("m1", "box", "can@box", Some("agents"));
+        catalog.apply_core_list(std::slice::from_ref(&machine));
+        let id = catalog.ssh[0].id.clone();
+        assert_eq!(catalog.ssh[0].session, "agents");
+        assert_eq!(catalog.save_core_machine(&machine, None).unwrap(), id);
+        assert_eq!(catalog.ssh.len(), 1);
+        assert!(catalog.ssh[0].enabled);
+    }
+
+    #[test]
+    fn core_list_changes_rename_drop_and_never_touch_unlinked_profiles() {
+        let mut catalog = EndpointCatalog::default();
+        let plain = catalog.add_ssh("Plain", "plain", "default").unwrap();
+        let machine = core_machine("m1", "box", "can@box", None);
+        let linked = catalog.save_core_machine(&machine, None).unwrap();
+        assert!(catalog.select_ssh(&linked));
+
+        let mut renamed = machine.clone();
+        renamed.name = "vps".into();
+        renamed.state = Some("needs_update".into());
+        assert!(catalog.apply_core_list(&[renamed]).is_empty());
+        assert_eq!(catalog.ssh[1].label, "vps");
+        assert_eq!(catalog.ssh[1].core.as_ref().unwrap().name, "vps");
+        assert_eq!(catalog.ssh[1].core_state.as_deref(), Some("needs_update"));
+
+        let removed = catalog.apply_core_list(&[]);
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].id, linked);
+        assert_eq!(catalog.ssh.len(), 1);
+        assert_eq!(catalog.ssh[0].id, plain);
+        assert_eq!(catalog.selected_profile, None);
     }
 }

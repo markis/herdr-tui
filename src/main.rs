@@ -25,6 +25,7 @@ mod copy_mode;
 mod core_backend;
 #[cfg(unix)]
 mod core_client;
+mod core_machines;
 mod detect;
 mod events;
 use ghostty_vt as ghostty;

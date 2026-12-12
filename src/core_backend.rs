@@ -158,6 +158,11 @@ pub(crate) fn resolve_core_bin() -> Option<PathBuf> {
     )
 }
 
+/// Whether a server started now from this environment would ask for the core backend.
+pub(crate) fn requested(config_enabled: bool) -> bool {
+    backend_requested(std::env::var_os(BACKEND_ENV_VAR).as_deref(), config_enabled)
+}
+
 /// Chooses the server's backend once, probing hc when core is requested.
 /// Returns a startup warning when core was requested but cannot be used.
 pub(crate) fn start(config_enabled: bool) -> Option<String> {
@@ -344,14 +349,16 @@ impl RunRequest {
 
 /// Which core a connection reaches, from this process's environment.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Target {
-    bin: PathBuf,
-    session: String,
-    state_home: Option<PathBuf>,
+pub(crate) struct Target {
+    pub(crate) bin: PathBuf,
+    pub(crate) session: String,
+    pub(crate) state_home: Option<PathBuf>,
 }
 
+pub(crate) type CoreTarget = Target;
+
 impl Target {
-    fn from_env() -> Result<Self, String> {
+    pub(crate) fn from_env() -> Result<Self, String> {
         let bin = resolve_core_bin().ok_or_else(core_bin_missing)?;
         let state_home = isolated_state_home();
         Ok(Self {
@@ -1695,6 +1702,11 @@ pub(crate) fn kill_terminal_later(address: String) {
         PENDING_KILLS.end();
         warn!(%err, "cannot end a shared herdr-core terminal");
     }
+}
+
+/// One call on this server's core connection.
+pub(crate) fn call(method: &str, params: Value) -> io::Result<Value> {
+    connection()?.client.call(method, params)
 }
 
 /// Whether there is no open core connection, so the next call reconnects.

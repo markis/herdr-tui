@@ -97,6 +97,12 @@ fn add_remote(state: &mut ClientShellState) -> ClientEndpointId {
         target: "dev@build.example".into(),
         session: "agents".into(),
         enabled: true,
+        core: None,
+        core_unlinked: None,
+        needs_setup: false,
+        setup_error: None,
+        core_state: None,
+        core_why: None,
     };
     let remote = ClientEndpointId::Ssh(profile.id.clone());
     state.set_endpoint_catalog(&[profile]);

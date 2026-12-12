@@ -1,6 +1,100 @@
 use super::*;
+use crate::core_machines::CoreMachineState;
 use crate::raw_input::RawInputEvent;
 use crossterm::event::{MouseButton, MouseEventKind};
+
+/// herdr-core's view of a saved machine, as the local server last wrote it to the catalog.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CoreMachineFacts {
+    pub(crate) name: Option<String>,
+    pub(crate) state: Option<CoreMachineState>,
+    pub(crate) why: Option<String>,
+    pub(crate) needs_setup: bool,
+}
+
+impl CoreMachineFacts {
+    pub(crate) fn of(profile: &crate::client::endpoint::SavedSshEndpoint) -> Self {
+        Self {
+            name: profile.core.as_ref().map(|link| link.name.clone()),
+            state: profile.core_machine_state(),
+            why: profile
+                .core_why
+                .clone()
+                .or_else(|| profile.setup_error.clone()),
+            needs_setup: profile.needs_setup,
+        }
+    }
+}
+
+/// The sidebar badge core's state gives a machine, when it says more than the bridge status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CoreMachineSignal {
+    pub(super) text: &'static str,
+    /// Drawn as an error rather than as a muted note.
+    pub(super) attention: bool,
+}
+
+pub(super) fn core_machine_signal(
+    facts: &CoreMachineFacts,
+    status: ClientEndpointStatus,
+) -> Option<CoreMachineSignal> {
+    let signal = |text, attention| Some(CoreMachineSignal { text, attention });
+    if facts.needs_setup {
+        return signal("· not set up", false);
+    }
+    match facts.state? {
+        CoreMachineState::NeedsLogin => signal("! auth", true),
+        CoreMachineState::NeedsUpdate => signal("! update", true),
+        CoreMachineState::Blocked => signal("! blocked", true),
+        // The bridge is a separate SSH session; only its failure makes core's reason the news.
+        CoreMachineState::Unreachable if status != ClientEndpointStatus::Online => {
+            signal("! unreachable", true)
+        }
+        CoreMachineState::Unreachable
+        | CoreMachineState::Connecting
+        | CoreMachineState::Connected
+        | CoreMachineState::InboundOnly
+        | CoreMachineState::Unknown => None,
+    }
+}
+
+/// The command a diagnostic suggests, from herdr's own error or else core's state.
+fn diagnostic_command(
+    profile_id: &impl std::fmt::Display,
+    herdr_error: Option<&str>,
+    facts: &CoreMachineFacts,
+) -> String {
+    let needs_login = match herdr_error {
+        Some(error) => crate::remote::ssh_error_requires_authentication(error),
+        None => facts.state == Some(CoreMachineState::NeedsLogin) || facts.needs_setup,
+    };
+    if needs_login {
+        format!("herdr machine reconnect {profile_id}")
+    } else {
+        format!("herdr machine status {profile_id}")
+    }
+}
+
+/// Body text for a machine whose only problem is the one core reports.
+fn core_diagnostic(facts: &CoreMachineFacts) -> Option<String> {
+    if facts.needs_setup {
+        return Some(match &facts.why {
+            Some(why) => format!("herdr is not set up on this machine: {why}"),
+            None => "herdr is not set up on this machine yet".into(),
+        });
+    }
+    let state = match facts.state? {
+        CoreMachineState::NeedsLogin => "needs a login",
+        CoreMachineState::NeedsUpdate => "needs an hc update",
+        CoreMachineState::Blocked => "is blocked",
+        CoreMachineState::Unreachable => "cannot be reached",
+        _ => return None,
+    };
+    Some(match &facts.why {
+        Some(why) => format!("herdr-core: this machine {state}: {why}"),
+        None => format!("herdr-core: this machine {state}"),
+    })
+}
 
 #[derive(Default)]
 pub(super) struct MachineDiagnostics {
@@ -17,6 +111,7 @@ impl MachineDiagnostics {
         self.errors
             .get(&endpoint.endpoint_id)
             .is_some_and(|message| crate::remote::ssh_error_requires_authentication(message))
+            || endpoint.core_machine.state == Some(CoreMachineState::NeedsLogin)
     }
 
     pub(super) fn badge_style(
@@ -174,15 +269,18 @@ impl ClientShellState {
         let ClientEndpointId::Ssh(profile_id) = id else {
             return;
         };
-        let Some(error) = self.machine_diagnostics.errors.get(id) else {
+        let facts = self
+            .endpoints
+            .iter()
+            .find(|endpoint| &endpoint.endpoint_id == id)
+            .map(|endpoint| endpoint.core_machine.clone())
+            .unwrap_or_default();
+        let herdr_error = self.machine_diagnostics.errors.get(id).cloned();
+        let command = diagnostic_command(profile_id, herdr_error.as_deref(), &facts);
+        let Some(error) = herdr_error.or_else(|| core_diagnostic(&facts)) else {
             return;
         };
         let code = machine_diagnostic_code(profile_id);
-        let command = if crate::remote::ssh_error_requires_authentication(error) {
-            format!("herdr machine reconnect {profile_id}")
-        } else {
-            format!("herdr machine status {profile_id}")
-        };
         // A requested retry can report its diagnostic, but must not replace another notice.
         if self
             .visible_endpoint_notice
@@ -198,8 +296,80 @@ impl ClientShellState {
                 code,
             },
             title: format!("{}: {command}", self.endpoint_label(id)),
-            body: error.clone(),
+            body: error,
             deadline: std::time::Instant::now() + std::time::Duration::from_secs(15),
         });
+    }
+}
+
+#[cfg(test)]
+mod core_state_tests {
+    use super::*;
+
+    fn facts(state: Option<CoreMachineState>, needs_setup: bool) -> CoreMachineFacts {
+        CoreMachineFacts {
+            name: Some("box".into()),
+            state,
+            why: Some("ssh said no".into()),
+            needs_setup,
+        }
+    }
+
+    #[test]
+    fn every_core_state_maps_to_a_badge_or_to_the_bridge_status() {
+        use ClientEndpointStatus::{Online, Reconnecting};
+        let text = |state, status| {
+            core_machine_signal(&facts(Some(state), false), status).map(|signal| signal.text)
+        };
+        for status in [Online, Reconnecting] {
+            assert_eq!(text(CoreMachineState::NeedsLogin, status), Some("! auth"));
+            assert_eq!(
+                text(CoreMachineState::NeedsUpdate, status),
+                Some("! update")
+            );
+            assert_eq!(text(CoreMachineState::Blocked, status), Some("! blocked"));
+            assert_eq!(text(CoreMachineState::Connecting, status), None);
+            assert_eq!(text(CoreMachineState::Connected, status), None);
+            assert_eq!(text(CoreMachineState::InboundOnly, status), None);
+            assert_eq!(text(CoreMachineState::Unknown, status), None);
+        }
+        assert_eq!(text(CoreMachineState::Unreachable, Online), None);
+        assert_eq!(
+            text(CoreMachineState::Unreachable, Reconnecting),
+            Some("! unreachable")
+        );
+        assert_eq!(core_machine_signal(&facts(None, false), Reconnecting), None);
+        let not_set_up =
+            core_machine_signal(&facts(Some(CoreMachineState::NeedsLogin), true), Online).unwrap();
+        assert_eq!(not_set_up.text, "· not set up");
+        assert!(!not_set_up.attention);
+    }
+
+    #[test]
+    fn core_diagnostics_suggest_reconnect_for_a_login_and_status_otherwise() {
+        let login = facts(Some(CoreMachineState::NeedsLogin), false);
+        assert_eq!(
+            diagnostic_command(&"p1", None, &login),
+            "herdr machine reconnect p1"
+        );
+        assert!(core_diagnostic(&login)
+            .unwrap()
+            .contains("needs a login: ssh said no"));
+        let update = facts(Some(CoreMachineState::NeedsUpdate), false);
+        assert_eq!(
+            diagnostic_command(&"p1", None, &update),
+            "herdr machine status p1"
+        );
+        assert_eq!(
+            core_diagnostic(&facts(Some(CoreMachineState::Connected), false)),
+            None
+        );
+        assert!(core_diagnostic(&facts(None, true))
+            .unwrap()
+            .contains("not set up"));
+        assert_eq!(
+            diagnostic_command(&"p1", Some("Permission denied (publickey)"), &update),
+            "herdr machine reconnect p1"
+        );
     }
 }

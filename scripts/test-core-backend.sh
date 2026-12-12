@@ -39,6 +39,7 @@ stop_test_cores() {
 }
 trap stop_test_cores EXIT
 
+# Test servers must not add saved machines to a core; tests that check the sync turn it on.
 status=0
 env -u HERDR_SOCKET_PATH -u HERDR_CLIENT_SOCKET_PATH -u HERDR_ENV \
   -u HERDR_PANE_ID -u HERDR_TAB_ID -u HERDR_WORKSPACE_ID \
@@ -46,6 +47,7 @@ env -u HERDR_SOCKET_PATH -u HERDR_CLIENT_SOCKET_PATH -u HERDR_ENV \
   HERDR_CORE_STATE_FROM_RUNTIME_DIR=1 \
   HERDR_CORE_BIN="$hc_bin" \
   HERDR_CORE_SESSION="$scratch_session" \
+  HERDR_MACHINE_SYNC=0 \
   cargo nextest run --locked --no-fail-fast \
   --status-level fail --final-status-level fail \
   --failure-output final --success-output never "$@" || status=$?

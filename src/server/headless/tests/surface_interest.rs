@@ -559,6 +559,12 @@ async fn two_headless_servers_drive_atomic_endpoint_handoff() {
         target: "dev@example.com".into(),
         session: "main".into(),
         enabled: true,
+        core: None,
+        core_unlinked: None,
+        needs_setup: false,
+        setup_error: None,
+        core_state: None,
+        core_why: None,
     };
     let target_id = ClientEndpointId::Ssh(profile.id.clone());
     let mut shell = crate::client::ClientShellState::new(

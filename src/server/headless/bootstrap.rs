@@ -61,6 +61,8 @@ pub fn run_server() -> io::Result<()> {
         }
         Err(err) => return Err(err),
     };
+    #[cfg(unix)]
+    crate::server::machine_sync::start();
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

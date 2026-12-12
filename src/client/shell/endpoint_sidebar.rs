@@ -605,8 +605,17 @@ fn render_endpoint_row(
     } else {
         state
     };
+    let core_signal =
+        super::machine_diagnostics::core_machine_signal(&endpoint.core_machine, endpoint.status);
+    let color = match core_signal {
+        Some(signal) if signal.attention => palette.red,
+        Some(_) => palette.overlay0,
+        None => color,
+    };
     let signal = if auth.required_for(endpoint) {
         "! auth".to_owned()
+    } else if let Some(signal) = core_signal {
+        signal.text.to_owned()
     } else if endpoint.status == ClientEndpointStatus::Attention {
         "! error".to_owned()
     } else if endpoint.endpoint_id.is_local() {
