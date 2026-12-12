@@ -15,7 +15,7 @@ hc_bin="$(command -v hc)" || {
 # Only cores holding files there are ours to stop.
 test_core_pids() {
   local pid socket
-  for pid in $(pgrep -f 'hc-launchd|herdr-core hold' || true); do
+  for pid in $(pgrep -f 'hc-launchd|herdr-core hold|(hc|herdr-core) serve' || true); do
     # A holder may have no state file open, so its socket location decides too.
     socket="$(ps -o command= -p "$pid" 2>/dev/null | sed -n 's/.*--socket \([^ ]*\).*/\1/p')"
     if [ -n "$socket" ] && [ -d "$(dirname "$(dirname "$socket")")/hc-state" ]; then
