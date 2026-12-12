@@ -92,6 +92,12 @@ fn shell_and_registry_with_source_failure(source_fail_after_write: bool) -> Test
         target: "dev@example.com".into(),
         session: "main".into(),
         enabled: true,
+        core: None,
+        core_unlinked: None,
+        needs_setup: false,
+        setup_error: None,
+        core_state: None,
+        core_why: None,
     };
     let target = ClientEndpointId::Ssh(profile.id.clone());
     shell.set_endpoint_catalog(&[profile]);

@@ -14,6 +14,12 @@ fn remote_profile() -> SavedSshEndpoint {
         target: "dev@build.example".into(),
         session: "agents".into(),
         enabled: true,
+        core: None,
+        core_unlinked: None,
+        needs_setup: false,
+        setup_error: None,
+        core_state: None,
+        core_why: None,
     }
 }
 

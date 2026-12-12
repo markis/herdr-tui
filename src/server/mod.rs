@@ -12,6 +12,8 @@ pub(crate) mod clipboard_image;
 #[cfg(unix)]
 pub mod headless;
 pub(crate) mod keybindings;
+#[cfg(unix)]
+pub(crate) mod machine_sync;
 pub(crate) mod notifications;
 pub(crate) mod pane_input;
 #[cfg(test)]

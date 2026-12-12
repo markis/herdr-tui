@@ -48,7 +48,7 @@ pub(crate) enum EndpointSupervisorEvent {
 #[derive(Clone)]
 enum ConnectTarget {
     Local(PathBuf),
-    Ssh(super::SavedSshEndpoint),
+    Ssh(Box<super::SavedSshEndpoint>),
 }
 
 struct ReconnectState {
@@ -110,7 +110,7 @@ impl EndpointSupervisors {
             .map(|profile| {
                 (
                     ClientEndpointId::Ssh(profile.id.clone()),
-                    ReconnectState::new(ConnectTarget::Ssh(profile.clone()), now),
+                    ReconnectState::new(ConnectTarget::Ssh(Box::new(profile.clone())), now),
                 )
             })
             .collect();
@@ -171,8 +171,10 @@ impl EndpointSupervisors {
             let state = self
                 .endpoints
                 .entry(ClientEndpointId::Ssh(profile.id.clone()))
-                .or_insert_with(|| ReconnectState::new(ConnectTarget::Ssh(profile.clone()), now));
-            state.target = ConnectTarget::Ssh(profile.clone());
+                .or_insert_with(|| {
+                    ReconnectState::new(ConnectTarget::Ssh(Box::new(profile.clone())), now)
+                });
+            state.target = ConnectTarget::Ssh(Box::new(profile.clone()));
         }
         retired
     }
@@ -827,6 +829,12 @@ mod tests {
             target: "build".into(),
             session: "agents".into(),
             enabled: true,
+            core: None,
+            core_unlinked: None,
+            needs_setup: false,
+            setup_error: None,
+            core_state: None,
+            core_why: None,
         }
     }
 

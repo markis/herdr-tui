@@ -66,6 +66,8 @@ impl Base {
             .env("XDG_RUNTIME_DIR", &self.runtime_dir)
             .env("HERDR_SOCKET_PATH", &self.socket)
             .env("SHELL", "/bin/sh")
+            // These servers share the user's state dir; keep its saved machines out of core.
+            .env("HERDR_MACHINE_SYNC", "0")
             // The config alone decides the backend here.
             .env_remove("HERDR_CORE_BACKEND")
             .env_remove("HERDR_CORE_SESSION")

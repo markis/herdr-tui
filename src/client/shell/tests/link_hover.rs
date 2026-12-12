@@ -98,6 +98,12 @@ fn ctrl_hover_pending_request_does_not_block_another_endpoint_with_the_same_boot
         target: "host".into(),
         session: "default".into(),
         enabled: true,
+        core: None,
+        core_unlinked: None,
+        needs_setup: false,
+        setup_error: None,
+        core_state: None,
+        core_why: None,
     };
     let endpoint = ClientEndpointId::Ssh(profile.id.clone());
     state.set_endpoint_catalog(&[profile]);

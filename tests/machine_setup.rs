@@ -199,6 +199,8 @@ fn setup_options(
         "FAKE_CLIENT_STATUS",
         String::from_utf8(status.stdout).unwrap(),
     );
+    // herdr's own SSH setup flow; with the core backend, add goes through `hc machine add` first.
+    command.env("HERDR_CORE_BACKEND", "0");
     for name in [
         "HERDR_ENV",
         "HERDR_SESSION",
@@ -326,6 +328,7 @@ fn machine_add_accepts_help_argument_order() {
     // Reach remote preparation, but never execute SSH or start a server.
     command.env("PATH", root.join("no-executables"));
     command.env("HOME", &root);
+    command.env("HERDR_CORE_BACKEND", "0");
     command.env("XDG_CONFIG_HOME", root.join("config"));
     command.env("XDG_STATE_HOME", root.join("state"));
     command.env("XDG_RUNTIME_DIR", &root);
