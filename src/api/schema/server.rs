@@ -20,7 +20,7 @@ pub struct ServerSshAgentRegisterParams {
     pub socket_path: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ServerCapabilities {
     pub live_handoff: bool,
     #[serde(default)]
@@ -37,6 +37,24 @@ pub struct ServerCapabilities {
     /// Supports connection-scoped `server.ssh_agent.register` on the local JSON API.
     #[serde(default)]
     pub ssh_agent_registration: bool,
+    /// Which build this server is; absent on upstream herdr.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<BuildIdentity>,
+    /// Whether pane programs run in herdr-core terminals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_backend: Option<bool>,
+    /// Whether workspaces live in herdr-app's shared layout document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_layout: Option<bool>,
+}
+
+/// A build of the herdr-tui fork.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct BuildIdentity {
+    /// Always `herdr-tui`.
+    pub fork: String,
+    /// The git commit it was built from, or `unknown`.
+    pub commit: String,
 }
 
 /// Where this server runs pane programs.

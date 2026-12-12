@@ -108,7 +108,11 @@ pub(crate) fn check_saved_ssh(target: &str, session: &str) -> io::Result<()> {
     ssh.session_name = session.to_owned();
     let check = || {
         let remote = find_installed_remote_herdr(&ssh)?;
-        match remote_server_status(&ssh, &remote, false)? {
+        let status = remote_server_status(&ssh, &remote, false)?;
+        if let Some(problem) = running_server_problem_for(&ssh, &remote, &status) {
+            return Err(io::Error::other(problem));
+        }
+        match status {
             RemoteServerStatus::Running {
                 endpoint_protocol_generation,
                 surface_interest,
@@ -136,6 +140,23 @@ pub(crate) fn check_saved_ssh(target: &str, session: &str) -> io::Result<()> {
         Err(_) if ssh.prepare_shared_transport().unwrap_or(false) => check(),
         result => result,
     }
+}
+
+/// Why the running remote server must not be attached to, if it is running and unsuitable.
+fn running_server_problem_for(
+    ssh: &RemoteSsh,
+    remote_herdr: &RemoteHerdr,
+    status: &RemoteServerStatus,
+) -> Option<String> {
+    let RemoteServerStatus::Running { observed, .. } = status else {
+        return None;
+    };
+    super::readiness::running_server_problem(
+        &super::readiness::ServerExpectation::for_remote_session(&ssh.session_name),
+        observed,
+        &ssh.session_name,
+        remote_herdr.executable.display(),
+    )
 }
 
 pub(crate) struct SavedSshSetup {
@@ -173,7 +194,26 @@ impl SavedSshSetup {
             return Ok(Vec::new());
         }
         let mut failure = String::new();
-        for candidate in &self.candidates {
+        // Sessions of a herdr that is not this fork are not ours to list or join.
+        let fork_candidates = self
+            .candidates
+            .iter()
+            .filter(|candidate| {
+                remote_client_status(&self.ssh, candidate)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|status| {
+                        matches!(
+                            classify_remote_binary(Some(&status), &candidate.platform, false),
+                            RemoteBinaryKind::Fork { .. }
+                        )
+                    })
+            })
+            .collect::<Vec<_>>();
+        if fork_candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        for candidate in fork_candidates {
             let output = self.ssh.shell_output(
                 &candidate.platform,
                 &candidate.executable.command(&["session", "list", "--json"]),
@@ -234,7 +274,11 @@ impl SavedSshSetup {
         if !output.status.success() {
             return Err(command_failed("remote server startup failed", &output));
         }
-        match remote_server_status(&ssh, &prepared.remote_herdr, true)? {
+        let status = remote_server_status(&ssh, &prepared.remote_herdr, true)?;
+        if let Some(problem) = running_server_problem_for(&ssh, &prepared.remote_herdr, &status) {
+            return Err(io::Error::other(problem));
+        }
+        match status {
             RemoteServerStatus::Running {
                 endpoint_protocol_generation,
                 surface_interest,
@@ -385,16 +429,6 @@ impl RemoteExecutable {
         session_args
     }
 
-    fn exists_command(&self) -> String {
-        match self {
-            Self::PosixShellPath(path) => format!("test -x {path}"),
-            Self::WindowsPath(path) => windows_powershell_script_command(&format!(
-                "if ($null -ne (Get-Command {} -CommandType Application -ErrorAction SilentlyContinue)) {{ exit 0 }}; exit 1",
-                crate::platform::quote_powershell_arg(path)
-            )),
-        }
-    }
-
     fn status_client_command(&self) -> String {
         match self {
             Self::PosixShellPath(path) => format!(
@@ -417,9 +451,11 @@ impl RemoteExecutable {
         };
         let args = Self::session_args(session_name, command);
         match self {
-            Self::PosixShellPath(_) => {
-                posix_remote_output_command(&format!("exec {}", self.command(&args)))
-            }
+            Self::PosixShellPath(_) => posix_remote_output_command(&format!(
+                "exec {}{}",
+                remote_server_env_prefix(session_name),
+                self.command(&args)
+            )),
             Self::WindowsPath(path) => {
                 windows_powershell_streaming_application_command(path, &args)
             }
@@ -429,12 +465,29 @@ impl RemoteExecutable {
     fn saved_bridge_command(&self, session_name: &str) -> String {
         let args = Self::session_args(session_name, &["remote-client-bridge"]);
         match self {
-            Self::PosixShellPath(_) => format!("exec {} </dev/null", self.command(&args)),
+            Self::PosixShellPath(_) => format!(
+                "exec {}{} </dev/null",
+                remote_server_env_prefix(session_name),
+                self.command(&args)
+            ),
             Self::WindowsPath(path) => {
                 windows_powershell_streaming_application_command(path, &args)
             }
         }
     }
+}
+
+/// `env` rather than shell assignments, so the prefix works from any login shell.
+fn remote_server_env_prefix(session_name: &str) -> String {
+    let mut prefix = String::from("env ");
+    for (name, value) in super::readiness::ServerExpectation::for_remote_session(session_name).env()
+    {
+        prefix.push_str(name);
+        prefix.push('=');
+        prefix.push_str(&shell_quote(&value));
+        prefix.push(' ');
+    }
+    prefix
 }
 
 #[derive(Debug, Clone)]
@@ -463,7 +516,7 @@ impl RemoteHerdr {
                 RemoteExecutable::WindowsPath("herdr.exe".to_string()),
             )
         } else {
-            let install_suffix = ".local/bin/herdr".to_string();
+            let install_suffix = super::readiness::FORK_INSTALL_SUFFIX.to_string();
             let shell_path = format!("\"$HOME/{install_suffix}\"");
             (install_suffix, RemoteExecutable::PosixShellPath(shell_path))
         };
@@ -1474,51 +1527,103 @@ fn prepare_discovered_remote_herdr(
         );
     }
     let override_binary = remote_binary_override_path()?;
+    let local_commit = crate::build_info::commit();
+    let mut installed_fork: Option<(RemoteHerdr, String, bool)> = None;
+    let mut others = Vec::new();
+    let default_probed = candidates
+        .iter()
+        .any(|candidate| candidate.executable == remote_herdr.executable);
+    let probes = candidates
+        .iter()
+        .map(|candidate| (candidate, false))
+        .chain((!default_probed).then_some((&remote_herdr, true)));
+    for (candidate, propagate_errors) in probes {
+        let status = match remote_client_status(ssh, candidate) {
+            Ok(status) => status,
+            Err(err) if propagate_errors => return Err(err),
+            Err(_) => None,
+        };
+        match classify_remote_binary(
+            status.as_ref(),
+            &candidate.platform,
+            require_surface_interest,
+        ) {
+            RemoteBinaryKind::Fork { commit, compatible } => {
+                if override_binary.is_none()
+                    && compatible
+                    && !crate::build_info::commits_differ(local_commit, &commit)
+                {
+                    return Ok(PreparedRemoteHerdr {
+                        remote_herdr: candidate.clone(),
+                        stop_after_install_approved: false,
+                    });
+                }
+                if installed_fork
+                    .as_ref()
+                    .is_none_or(|(_, _, best_compatible)| compatible && !best_compatible)
+                {
+                    installed_fork = Some((candidate.clone(), commit, compatible));
+                }
+            }
+            RemoteBinaryKind::Other { version } => {
+                others.push((candidate.executable.display().to_owned(), version));
+            }
+            RemoteBinaryKind::Unusable => {}
+        }
+    }
+    for (path, version) in &others {
+        eprintln!(
+            "note: {path} on {} is herdr {}, not herdr-tui; it is left untouched.",
+            ssh.target(),
+            version_label(version.as_deref())
+        );
+    }
 
-    if override_binary.is_none() {
-        for candidate in candidates {
-            if remote_binary_supports_endpoint_requirement(ssh, candidate, require_surface_interest)
-                .unwrap_or(false)
-            {
+    let can_seed =
+        override_binary.is_some() || local_binary_can_seed_remote(&remote_herdr.platform);
+    let stale = installed_fork.as_ref().map(|(_, commit, _)| commit.clone());
+    if !can_seed {
+        if let Some((candidate, commit, true)) = installed_fork {
+            eprintln!(
+                "note: herdr-tui on {} is build {commit} and this one is {local_commit}; set {REMOTE_BINARY_ENV_VAR} to a build for {} to update it. Using the installed one.",
+                ssh.target(),
+                remote_herdr.platform.asset_key()
+            );
+            return Ok(PreparedRemoteHerdr {
+                remote_herdr: candidate,
+                stop_after_install_approved: false,
+            });
+        }
+        return Err(upstream_release_download_disabled(&remote_herdr.platform));
+    }
+    let source_description =
+        install_source_description(&remote_herdr.platform, override_binary.as_deref());
+    match installed_fork {
+        Some((candidate, remote_commit, compatible)) => {
+            let approved = confirm_remote_update(
+                &ssh.destination(),
+                &remote_herdr,
+                &remote_commit,
+                &source_description,
+            )?;
+            if !approved {
+                if !compatible {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "remote herdr update cancelled",
+                    ));
+                }
+                eprintln!(
+                    "keeping herdr-tui build {remote_commit} on {}.",
+                    ssh.target()
+                );
                 return Ok(PreparedRemoteHerdr {
-                    remote_herdr: candidate.clone(),
+                    remote_herdr: candidate,
                     stop_after_install_approved: false,
                 });
             }
         }
-        if remote_binary_supports_endpoint_requirement(
-            ssh,
-            &remote_herdr,
-            require_surface_interest,
-        )? {
-            return Ok(PreparedRemoteHerdr {
-                remote_herdr,
-                stop_after_install_approved: false,
-            });
-        }
-    }
-
-    let mut stop_after_install_approved = false;
-    if let Some(status_probe_herdr) = candidates.first().or_else(|| {
-        remote_binary_exists(ssh, &remote_herdr)
-            .ok()
-            .and_then(|exists| exists.then_some(&remote_herdr))
-    }) {
-        stop_after_install_approved = confirm_remote_install_with_running_server(
-            ssh,
-            status_probe_herdr,
-            require_surface_interest,
-        )?;
-    }
-    if override_binary.is_none() && !local_binary_can_seed_remote(&remote_herdr.platform) {
-        return Err(upstream_release_download_disabled(&remote_herdr.platform));
-    }
-    if !stop_after_install_approved {
-        confirm_remote_install(
-            &ssh.destination(),
-            &remote_herdr,
-            &install_source_description(&remote_herdr.platform, override_binary.as_deref()),
-        )?;
+        None => confirm_remote_install(&ssh.destination(), &remote_herdr, &source_description)?,
     }
     let source = resolve_install_source(&remote_herdr.platform, override_binary)?;
     let install_result = ssh.install_herdr(&remote_herdr, &source.path);
@@ -1531,30 +1636,59 @@ fn prepare_discovered_remote_herdr(
             remote_herdr.executable.display()
         )));
     }
-    warn_if_remote_bin_not_on_path(ssh)?;
+    if stale.is_some() {
+        restart_updated_remote_server(ssh, &remote_herdr)?;
+    }
 
     Ok(PreparedRemoteHerdr {
         remote_herdr,
-        stop_after_install_approved,
+        stop_after_install_approved: false,
     })
+}
+
+/// After an update, restarts a core-backed fork server with `server detach` so it runs the new
+/// binary and keeps its programs. Any other running server is left to the readiness check.
+fn restart_updated_remote_server(ssh: &RemoteSsh, remote_herdr: &RemoteHerdr) -> io::Result<()> {
+    let RemoteServerStatus::Running { observed, .. } =
+        remote_server_status(ssh, remote_herdr, false)?
+    else {
+        return Ok(());
+    };
+    if observed.is_fork() && observed.restart_command() == super::readiness::RestartCommand::Detach
+    {
+        restart_remote_server(ssh, remote_herdr, super::readiness::RestartCommand::Detach)?;
+    }
+    Ok(())
 }
 
 pub(super) fn find_installed_remote_herdr(ssh: &RemoteSsh) -> io::Result<RemoteHerdr> {
     let platform = detect_remote_platform(ssh)?.platform;
     let remote_herdr = RemoteHerdr::for_platform(platform);
     let candidates = remote_binary_candidates(ssh, &remote_herdr)?;
+    let mut found_other = false;
     for mut candidate in candidates {
         if let Some(status) = remote_client_status(ssh, &candidate)? {
-            if status.supports_endpoint_requirement(&candidate.platform, true) {
-                candidate.bridge_idle_timeout = status.remote_bridge_idle_timeout;
-                return Ok(candidate);
+            match classify_remote_binary(Some(&status), &candidate.platform, true) {
+                RemoteBinaryKind::Fork {
+                    compatible: true, ..
+                } => {
+                    candidate.bridge_idle_timeout = status.remote_bridge_idle_timeout;
+                    return Ok(candidate);
+                }
+                RemoteBinaryKind::Other { .. } => found_other = true,
+                _ => {}
             }
         }
     }
+    let found = if found_other {
+        "only a herdr that is not herdr-tui was found, and it is left untouched"
+    } else {
+        "matching herdr-tui is not installed"
+    };
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         format!(
-            "matching Herdr is not ready on {}; run `herdr --remote {}` interactively to install or update it",
+            "herdr-tui is not ready on {}: {found}; run `herdr --remote {}` interactively to install or update it",
             ssh.target(),
             ssh.target()
         ),
@@ -1819,12 +1953,7 @@ fn remote_binary_candidates(
         ));
     }
 
-    let mut candidates = Vec::new();
-
-    if let Some(path_candidate) = remote_binary_on_path_any(ssh, remote_herdr)? {
-        push_if_new_remote_binary_candidate(&mut candidates, path_candidate);
-    }
-
+    let path_candidate = remote_binary_on_path_any(ssh, remote_herdr)?;
     let output = ssh.sh_output(&known_remote_binary_candidate_script(
         &remote_herdr.platform,
     ))?;
@@ -1832,11 +1961,36 @@ fn remote_binary_candidates(
         return Err(command_failed("remote binary discovery failed", &output));
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    for candidate in remote_herdrs_from_path_discovery(remote_herdr, &stdout) {
+    Ok(ordered_remote_binary_candidates(
+        path_candidate,
+        remote_herdrs_from_path_discovery(remote_herdr, &stdout),
+    ))
+}
+
+/// The fork's own install first, so an upstream `herdr` earlier on PATH never wins; then PATH,
+/// then the other known install locations.
+fn ordered_remote_binary_candidates(
+    path_candidate: Option<RemoteHerdr>,
+    known: Vec<RemoteHerdr>,
+) -> Vec<RemoteHerdr> {
+    let (fork_installs, others): (Vec<_>, Vec<_>) =
+        known.into_iter().partition(is_fork_install_candidate);
+    let mut candidates = Vec::new();
+    for candidate in fork_installs
+        .into_iter()
+        .chain(path_candidate)
+        .chain(others)
+    {
         push_if_new_remote_binary_candidate(&mut candidates, candidate);
     }
+    candidates
+}
 
-    Ok(candidates)
+fn is_fork_install_candidate(candidate: &RemoteHerdr) -> bool {
+    candidate
+        .resolved_executable
+        .as_deref()
+        .is_some_and(|path| path.ends_with(&format!("/{}", super::readiness::FORK_INSTALL_SUFFIX)))
 }
 
 fn windows_remote_binary_candidate_command() -> String {
@@ -1885,6 +2039,11 @@ emit() {
     fi
 }
 if [ -n "$home" ]; then
+    emit "$home/"#,
+    );
+    script.push_str(super::readiness::FORK_INSTALL_SUFFIX);
+    script.push_str(
+        r#""
     emit "$home/.local/bin/herdr"
 fi
 "#,
@@ -2002,14 +2161,6 @@ fn remote_binary_supports_endpoint_requirement(
     )
 }
 
-fn remote_binary_exists(ssh: &RemoteSsh, remote_herdr: &RemoteHerdr) -> io::Result<bool> {
-    let command = remote_herdr.executable.exists_command();
-    Ok(ssh
-        .shell_output(&remote_herdr.platform, &command)?
-        .status
-        .success())
-}
-
 fn remote_binary_override_path() -> io::Result<Option<PathBuf>> {
     let Some(value) = std::env::var_os(REMOTE_BINARY_ENV_VAR) else {
         return Ok(None);
@@ -2112,6 +2263,7 @@ fn windows_package_identity(custom: bool, sha256: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RemoteServerStatus {
     Running {
+        observed: super::readiness::ObservedServer,
         version: Option<String>,
         endpoint_protocol_generation: Option<u32>,
         surface_interest: bool,
@@ -2147,6 +2299,7 @@ fn ensure_remote_server_ready(
 ) -> io::Result<()> {
     let status = remote_server_status(ssh, remote_herdr, require_surface_interest)?;
     let RemoteServerStatus::Running {
+        observed,
         version,
         endpoint_protocol_generation,
         surface_interest,
@@ -2156,26 +2309,42 @@ fn ensure_remote_server_ready(
     else {
         return Ok(());
     };
+    let expected = super::readiness::ServerExpectation::for_remote_session(&ssh.session_name);
+    let problem = || {
+        super::readiness::running_server_problem(
+            &expected,
+            &observed,
+            &ssh.session_name,
+            remote_herdr.executable.display(),
+        )
+    };
+    if !observed.is_fork() {
+        return Err(io::Error::other(format!(
+            "{} on {}",
+            problem().unwrap_or_default(),
+            ssh.target()
+        )));
+    }
 
-    let Some(reason) = remote_server_restart_reason(
+    if let Some(reason) = remote_server_restart_reason(
         endpoint_protocol_generation,
         detached_server_daemon,
         require_surface_interest,
         surface_interest,
         health_check,
-    ) else {
-        return Ok(());
-    };
-
-    if stop_after_install_approved {
-        stop_remote_server(ssh, remote_herdr)?;
-        return Ok(());
+    ) {
+        let command = observed.restart_command();
+        if stop_after_install_approved
+            || confirm_remote_server_stop(&ssh.destination(), version.as_deref(), reason, command)?
+        {
+            return restart_remote_server(ssh, remote_herdr, command);
+        }
     }
 
-    if confirm_remote_server_stop(&ssh.destination(), version.as_deref(), reason)? {
-        stop_remote_server(ssh, remote_herdr)?;
+    match problem() {
+        Some(problem) => Err(io::Error::other(format!("{problem} ({})", ssh.target()))),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 fn confirm_remote_install_with_running_server(
@@ -2211,6 +2380,7 @@ fn confirm_remote_install_with_running_server(
         }
     };
     let RemoteServerStatus::Running {
+        observed,
         version,
         endpoint_protocol_generation,
         surface_interest,
@@ -2220,6 +2390,9 @@ fn confirm_remote_install_with_running_server(
     else {
         return Ok(false);
     };
+    if !observed.is_fork() {
+        return Ok(false);
+    }
     let plan = remote_install_running_server_plan(
         *endpoint_protocol_generation,
         *detached_server_daemon,
@@ -2293,7 +2466,9 @@ fn remote_server_status(
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let status = parse_remote_server_status_json(stdout.trim())?;
+    // A server that is not this fork is reported, never bridged to.
     if require_surface_interest
+        && matches!(&status, RemoteServerStatus::Running { observed, .. } if observed.is_fork())
         && matches!(
             status,
             RemoteServerStatus::Running {
@@ -2351,6 +2526,53 @@ struct RemoteClientStatusJson {
     remote_host_bridge: bool,
     #[serde(default)]
     remote_bridge_idle_timeout: bool,
+    #[serde(default)]
+    build: Option<RemoteBuildJson>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RemoteBuildJson {
+    #[serde(default)]
+    fork: Option<String>,
+    #[serde(default)]
+    commit: Option<String>,
+}
+
+/// What a remote `herdr` binary is, from its client status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RemoteBinaryKind {
+    /// This fork; `compatible` when it meets the endpoint requirement.
+    Fork {
+        commit: String,
+        compatible: bool,
+    },
+    /// Upstream herdr or anything else: never used, stopped or replaced.
+    Other {
+        version: Option<String>,
+    },
+    Unusable,
+}
+
+fn classify_remote_binary(
+    status: Option<&RemoteClientStatusJson>,
+    platform: &RemotePlatform,
+    require_surface_interest: bool,
+) -> RemoteBinaryKind {
+    let Some(status) = status else {
+        return RemoteBinaryKind::Unusable;
+    };
+    let build = status.build.as_ref();
+    if !super::readiness::is_fork_build(build.and_then(|build| build.fork.as_deref())) {
+        return RemoteBinaryKind::Other {
+            version: status.version.clone(),
+        };
+    }
+    RemoteBinaryKind::Fork {
+        commit: build
+            .and_then(|build| build.commit.clone())
+            .unwrap_or_else(|| crate::build_info::UNKNOWN_COMMIT.to_owned()),
+        compatible: status.supports_endpoint_requirement(platform, require_surface_interest),
+    }
 }
 
 impl RemoteClientStatusJson {
@@ -2382,6 +2604,15 @@ struct RemoteServerStatusJson {
     running: bool,
     version: Option<String>,
     capabilities: Option<RemoteServerCapabilitiesJson>,
+    #[serde(default)]
+    backend: Option<RemoteServerBackendJson>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RemoteServerBackendJson {
+    kind: String,
+    #[serde(default)]
+    core_session: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2394,6 +2625,12 @@ struct RemoteServerCapabilitiesJson {
     surface_interest: bool,
     #[serde(default)]
     health_check: bool,
+    #[serde(default)]
+    build: Option<RemoteBuildJson>,
+    #[serde(default)]
+    core_backend: Option<bool>,
+    #[serde(default)]
+    shared_layout: Option<bool>,
 }
 
 fn parse_client_status_json(status: &str) -> Option<RemoteClientStatusJson> {
@@ -2421,8 +2658,28 @@ fn parse_remote_server_status_json(status: &str) -> io::Result<RemoteServerStatu
     }
 
     let capabilities = parsed.capabilities;
+    let build = capabilities
+        .as_ref()
+        .and_then(|capabilities| capabilities.build.as_ref());
+    let observed = super::readiness::ObservedServer {
+        version: parsed.version.clone(),
+        fork: build.and_then(|build| build.fork.clone()),
+        commit: build.and_then(|build| build.commit.clone()),
+        core_backend: capabilities
+            .as_ref()
+            .and_then(|capabilities| capabilities.core_backend),
+        backend_kind: parsed.backend.as_ref().map(|backend| backend.kind.clone()),
+        shared_layout: capabilities
+            .as_ref()
+            .and_then(|capabilities| capabilities.shared_layout),
+        core_session: parsed
+            .backend
+            .as_ref()
+            .and_then(|backend| backend.core_session.clone()),
+    };
 
     Ok(RemoteServerStatus::Running {
+        observed,
         version: parsed.version,
         endpoint_protocol_generation: capabilities
             .as_ref()
@@ -2443,6 +2700,7 @@ fn confirm_remote_server_stop(
     target: &str,
     version: Option<&str>,
     reason: RemoteServerRestartReason,
+    command: super::readiness::RestartCommand,
 ) -> io::Result<bool> {
     let required_upgrade = matches!(
         reason,
@@ -2491,7 +2749,14 @@ fn confirm_remote_server_stop(
         }
     }
 
-    eprintln!("This stops active remote pane processes, including shells, agents, dev servers, and tests.");
+    match command {
+        super::readiness::RestartCommand::Stop => eprintln!(
+            "This stops active remote pane processes, including shells, agents, dev servers, and tests."
+        ),
+        super::readiness::RestartCommand::Detach => eprintln!(
+            "It runs on herdr-core, so it restarts with `server detach` and its programs keep running."
+        ),
+    }
     let prompt = if required_upgrade {
         "stop and update the remote server, then continue attaching? [y/N] "
     } else {
@@ -2513,18 +2778,33 @@ fn confirm_remote_server_stop(
     Ok(false)
 }
 
-fn stop_remote_server(ssh: &RemoteSsh, remote_herdr: &RemoteHerdr) -> io::Result<()> {
+/// Ends a fork server so the bridge restarts it: `server detach` on herdr-core keeps its
+/// programs, `server stop` ends them.
+fn restart_remote_server(
+    ssh: &RemoteSsh,
+    remote_herdr: &RemoteHerdr,
+    restart: super::readiness::RestartCommand,
+) -> io::Result<()> {
     let command = remote_herdr
         .executable
-        .session_command(&ssh.session_name, &["server", "stop"]);
+        .session_command(&ssh.session_name, &restart.args());
     let output = ssh.shell_output(&remote_herdr.platform, &command)?;
     if !output.status.success() {
-        return Err(command_failed("remote server stop failed", &output));
+        return Err(command_failed(
+            &format!("remote {} failed", restart.args().join(" ")),
+            &output,
+        ));
     }
 
     wait_for_remote_server_shutdown(ssh, remote_herdr)?;
+    let how = match restart {
+        super::readiness::RestartCommand::Detach => {
+            "detached the remote herdr server (its programs keep running)"
+        }
+        super::readiness::RestartCommand::Stop => "stopped the remote herdr server",
+    };
     eprintln!(
-        "stopped the remote herdr server on {}; it will restart when the remote client bridge attaches.",
+        "{how} on {}; it will restart when the remote client bridge attaches.",
         ssh.target()
     );
     Ok(())
@@ -2552,28 +2832,6 @@ fn wait_for_remote_server_shutdown(ssh: &RemoteSsh, remote_herdr: &RemoteHerdr) 
 
 fn version_label(version: Option<&str>) -> &str {
     version.unwrap_or("unknown")
-}
-
-fn warn_if_remote_bin_not_on_path(ssh: &RemoteSsh) -> io::Result<()> {
-    let output = ssh.posix_user_shell_output("command -v herdr")?;
-    if output.status.success()
-        && remote_shell_resolves_managed_install(&String::from_utf8_lossy(&output.stdout))
-    {
-        return Ok(());
-    }
-
-    eprintln!(
-        "herdr: installed remote binary to ~/.local/bin/herdr, but the remote shell does not resolve `herdr` to that path"
-    );
-    Ok(())
-}
-
-fn remote_shell_resolves_managed_install(stdout: &str) -> bool {
-    stdout
-        .lines()
-        .next()
-        .map(str::trim)
-        .is_some_and(|path| path.ends_with("/.local/bin/herdr"))
 }
 
 fn upstream_release_download_disabled(platform: &RemotePlatform) -> io::Error {
@@ -2763,6 +3021,31 @@ fn read_remote_confirmation(reader: &mut impl io::BufRead, default: bool) -> io:
     }
 }
 
+fn confirm_remote_update(
+    target: &str,
+    remote_herdr: &RemoteHerdr,
+    remote_commit: &str,
+    source_description: &str,
+) -> io::Result<bool> {
+    let local_commit = crate::build_info::commit();
+    if !io::stdin().is_terminal() {
+        return Err(io::Error::other(format!(
+            "herdr-tui on {target} is build {remote_commit} and this one is {local_commit}; nothing was changed there. Run from an interactive terminal to approve updating it"
+        )));
+    }
+    eprintln!("herdr-tui on {target} is build {remote_commit}; this one is build {local_commit}.");
+    eprintln!(
+        "A running herdr-tui server on herdr-core is then restarted with `server detach`; its programs keep running."
+    );
+    eprint!(
+        "Install {} to {}? [Y/n] ",
+        source_description,
+        remote_herdr.executable.display()
+    );
+    io::stderr().flush()?;
+    read_remote_confirmation(&mut io::stdin().lock(), true)
+}
+
 fn confirm_remote_install(
     target: &str,
     remote_herdr: &RemoteHerdr,
@@ -2770,15 +3053,17 @@ fn confirm_remote_install(
 ) -> io::Result<()> {
     if !io::stdin().is_terminal() {
         return Err(io::Error::other(format!(
-            "matching remote herdr {} is not installed at {}; run from an interactive terminal to approve installation",
+            "herdr-tui {} (build {}) is not installed at {}; run from an interactive terminal to approve installation",
             current_version(),
+            crate::build_info::commit(),
             remote_herdr.executable.display()
         )));
     }
 
     eprintln!(
-        "matching herdr {} is not installed on {target} for {}.",
+        "herdr-tui {} (build {}) is not installed on {target} for {}; it goes in its own directory, beside any upstream herdr.",
         current_version(),
+        crate::build_info::commit(),
         remote_herdr.platform.asset_key()
     );
     eprint!(
@@ -2802,8 +3087,8 @@ fn posix_remote_api_discovery_script(platform: &RemotePlatform, session: &str) -
     format!(
         r#"set -f
 candidates=$(
-command -v herdr
 {discovery}
+command -v herdr
 )
 IFS='
 '
@@ -2814,14 +3099,16 @@ for candidate in $candidates; do
         *) continue ;;
     esac
     [ -x "$candidate" ] || continue
+    "$candidate" status client --json </dev/null 2>/dev/null | grep -q '"fork":"{fork}"' || continue
     if capability=$("$candidate" --session {session} remote-api-bridge --check </dev/null 2>/dev/null) && [ "$capability" = herdr-api-bridge-v1 ]; then
         printf '%s\n' "$candidate"
         exit 0
     fi
 done
-printf '%s\n' 'remote Herdr does not support machine API forwarding; update Herdr on this machine' >&2
+printf '%s\n' 'herdr-tui with machine API forwarding is not installed on this machine' >&2
 exit 2"#,
         discovery = known_remote_binary_candidate_script(platform),
+        fork = crate::build_info::FORK,
         session = shell_quote(session),
     )
 }
@@ -4471,6 +4758,7 @@ mod tests {
             ],
             remote_host_bridge: false,
             remote_bridge_idle_timeout: false,
+            build: None,
         };
         assert!(status.supports_endpoint_requirement(&linux, true));
         for index in 0..status.endpoint_capabilities.len() {
@@ -5063,11 +5351,6 @@ mod tests {
                 "$arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }; [Console]::Out.WriteLine('herdr-windows:' + $arch); exit 0",
             ),
             (
-                "PATH lookup",
-                executable.exists_command(),
-                "if ($null -ne (Get-Command herdr.exe -CommandType Application -ErrorAction SilentlyContinue)) { exit 0 }; exit 1",
-            ),
-            (
                 "client status",
                 executable.status_client_command(),
                 "& herdr.exe status client '--json'; exit $LASTEXITCODE",
@@ -5404,7 +5687,7 @@ function Get-Process {
             assert_eq!(
                 remote_api_bridge_command(&remote_herdr, session, false),
                 posix_remote_output_command(&format!(
-                    "exec \"$HOME/.local/bin/herdr\" --session {session} remote-api-bridge"
+                    "exec \"$HOME/.local/share/herdr-tui/bin/herdr\" --session {session} remote-api-bridge"
                 ))
             );
         }
@@ -5439,11 +5722,11 @@ function Get-Process {
             remote_herdr
                 .executable
                 .bridge_command(crate::session::DEFAULT_SESSION_NAME),
-            "printf '\\n%s\\n' 'herdr-remote-output-ready:1'\nexec \"$HOME/.local/bin/herdr\" remote-client-bridge"
+            "printf '\\n%s\\n' 'herdr-remote-output-ready:1'\nexec env HERDR_CORE_BACKEND=1 HERDR_CORE_REQUIRED=1 HERDR_SHARE_LAYOUT=1 HERDR_CORE_SESSION=default \"$HOME/.local/share/herdr-tui/bin/herdr\" remote-client-bridge"
         );
         assert_eq!(
             remote_herdr.executable.saved_bridge_command("agents"),
-            "exec \"$HOME/.local/bin/herdr\" --session agents remote-client-bridge </dev/null"
+            "exec env HERDR_CORE_BACKEND=1 HERDR_CORE_REQUIRED=1 HERDR_SHARE_LAYOUT=1 HERDR_CORE_SESSION=agents \"$HOME/.local/share/herdr-tui/bin/herdr\" --session agents remote-client-bridge </dev/null"
         );
     }
 
@@ -5460,7 +5743,7 @@ function Get-Process {
             remote_herdr
                 .executable
                 .bridge_command(crate::session::DEFAULT_SESSION_NAME),
-            "printf '\\n%s\\n' 'herdr-remote-output-ready:1'\nexec /usr/bin/herdr remote-client-bridge"
+            "printf '\\n%s\\n' 'herdr-remote-output-ready:1'\nexec env HERDR_CORE_BACKEND=1 HERDR_CORE_REQUIRED=1 HERDR_SHARE_LAYOUT=1 HERDR_CORE_SESSION=default /usr/bin/herdr remote-client-bridge"
         );
     }
 
@@ -5478,7 +5761,7 @@ function Get-Process {
             remote_herdr
                 .executable
                 .bridge_command(crate::session::DEFAULT_SESSION_NAME),
-            "printf '\\n%s\\n' 'herdr-remote-output-ready:1'\nexec '/opt/herdr bin/herdr' remote-client-bridge"
+            "printf '\\n%s\\n' 'herdr-remote-output-ready:1'\nexec env HERDR_CORE_BACKEND=1 HERDR_CORE_REQUIRED=1 HERDR_SHARE_LAYOUT=1 HERDR_CORE_SESSION=default '/opt/herdr bin/herdr' remote-client-bridge"
         );
     }
 
@@ -5496,7 +5779,7 @@ function Get-Process {
             remote_herdr
                 .executable
                 .bridge_command(crate::session::DEFAULT_SESSION_NAME),
-            "printf '\\n%s\\n' 'herdr-remote-output-ready:1'\nexec /opt/homebrew/bin/herdr remote-client-bridge"
+            "printf '\\n%s\\n' 'herdr-remote-output-ready:1'\nexec env HERDR_CORE_BACKEND=1 HERDR_CORE_REQUIRED=1 HERDR_SHARE_LAYOUT=1 HERDR_CORE_SESSION=default /opt/homebrew/bin/herdr remote-client-bridge"
         );
         assert_eq!(remote_herdr.platform.asset_key(), "macos-aarch64");
     }
@@ -5593,7 +5876,7 @@ function Get-Process {
             remote_herdr
                 .executable
                 .bridge_command(crate::session::DEFAULT_SESSION_NAME),
-            "printf '\\n%s\\n' 'herdr-remote-output-ready:1'\nexec '/opt/herdr'\\''s/bin/herdr' remote-client-bridge"
+            "printf '\\n%s\\n' 'herdr-remote-output-ready:1'\nexec env HERDR_CORE_BACKEND=1 HERDR_CORE_REQUIRED=1 HERDR_SHARE_LAYOUT=1 HERDR_CORE_SESSION=default '/opt/herdr'\\''s/bin/herdr' remote-client-bridge"
         );
     }
 
@@ -5617,20 +5900,6 @@ function Get-Process {
         let remote_herdr = remote_herdr_from_path_discovery(&remote_herdr, "\n");
 
         assert!(remote_herdr.is_none());
-    }
-
-    #[test]
-    fn remote_shell_path_warning_accepts_managed_install() {
-        assert!(remote_shell_resolves_managed_install(
-            "/home/can/.local/bin/herdr\n"
-        ));
-        assert!(remote_shell_resolves_managed_install(
-            "/Users/can/.local/bin/herdr\n"
-        ));
-        assert!(!remote_shell_resolves_managed_install(
-            "/usr/local/bin/herdr\n"
-        ));
-        assert!(!remote_shell_resolves_managed_install(""));
     }
 
     #[test]
@@ -5752,6 +6021,10 @@ function Get-Process {
             )
             .unwrap(),
             RemoteServerStatus::Running {
+                observed: super::super::readiness::ObservedServer {
+                    version: Some("0.6.0".into()),
+                    ..Default::default()
+                },
                 version: Some("0.6.0".into()),
                 endpoint_protocol_generation: Some(1),
                 surface_interest: true,
@@ -5769,6 +6042,10 @@ function Get-Process {
             )
             .unwrap(),
             RemoteServerStatus::Running {
+                observed: super::super::readiness::ObservedServer {
+                    version: Some("0.6.0".into()),
+                    ..Default::default()
+                },
                 version: Some("0.6.0".into()),
                 endpoint_protocol_generation: None,
                 surface_interest: false,
@@ -6122,5 +6399,158 @@ function Get-Process {
         InstallSource::temporary(path, dir.clone()).cleanup();
 
         assert!(!dir.exists());
+    }
+
+    fn linux() -> RemotePlatform {
+        RemotePlatform {
+            os: "linux",
+            arch: "x86_64",
+        }
+    }
+
+    fn client_status(json: &str) -> RemoteClientStatusJson {
+        parse_client_status_json(json).unwrap()
+    }
+
+    const COMPATIBLE: &str = r#""endpoint_protocol_generation":1,"endpoint_capabilities":["surface_interest","presentation_effects_fence","health_check"]"#;
+
+    #[test]
+    fn a_remote_binary_is_this_fork_only_with_the_fork_marker() {
+        let fork = client_status(&format!(
+            r#"{{"version":"0.9.5",{COMPATIBLE},"build":{{"fork":"herdr-tui","commit":"abc123"}}}}"#
+        ));
+        assert_eq!(
+            classify_remote_binary(Some(&fork), &linux(), true),
+            RemoteBinaryKind::Fork {
+                commit: "abc123".into(),
+                compatible: true
+            }
+        );
+
+        // Upstream 0.9.5 is fully endpoint-compatible but is not this fork.
+        let upstream = client_status(&format!(r#"{{"version":"0.9.5",{COMPATIBLE}}}"#));
+        assert!(upstream.supports_endpoint_requirement(&linux(), true));
+        assert_eq!(
+            classify_remote_binary(Some(&upstream), &linux(), true),
+            RemoteBinaryKind::Other {
+                version: Some("0.9.5".into())
+            }
+        );
+        let other_fork = client_status(&format!(
+            r#"{{"version":"0.9.5",{COMPATIBLE},"build":{{"fork":"herdr","commit":"abc"}}}}"#
+        ));
+        assert!(matches!(
+            classify_remote_binary(Some(&other_fork), &linux(), true),
+            RemoteBinaryKind::Other { .. }
+        ));
+        assert_eq!(
+            classify_remote_binary(None, &linux(), true),
+            RemoteBinaryKind::Unusable
+        );
+        let no_commit = client_status(r#"{"version":"0.9.5","build":{"fork":"herdr-tui"}}"#);
+        assert_eq!(
+            classify_remote_binary(Some(&no_commit), &linux(), true),
+            RemoteBinaryKind::Fork {
+                commit: "unknown".into(),
+                compatible: false
+            }
+        );
+    }
+
+    #[test]
+    fn the_fork_install_is_looked_up_before_path_and_other_locations() {
+        let base = RemoteHerdr::for_platform(linux());
+        let fork = base
+            .clone()
+            .with_posix_path("/home/u/.local/share/herdr-tui/bin/herdr");
+        let on_path = base.clone().with_posix_path("/usr/local/bin/herdr");
+        let local_bin = base.clone().with_posix_path("/home/u/.local/bin/herdr");
+        let ordered = ordered_remote_binary_candidates(
+            Some(on_path.clone()),
+            vec![local_bin.clone(), fork.clone(), on_path.clone()],
+        );
+        let paths = ordered
+            .iter()
+            .map(|candidate| candidate.executable.display().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            paths,
+            [
+                fork.executable.display(),
+                on_path.executable.display(),
+                local_bin.executable.display()
+            ]
+        );
+        assert!(known_remote_binary_candidate_script(&linux()).contains(
+            "emit \"$home/.local/share/herdr-tui/bin/herdr\"\n    emit \"$home/.local/bin/herdr\""
+        ));
+    }
+
+    #[test]
+    fn the_fork_installs_to_its_own_path_not_over_upstream() {
+        let remote = RemoteHerdr::for_platform(linux());
+        assert_eq!(remote.install_suffix, ".local/share/herdr-tui/bin/herdr");
+        assert_eq!(
+            remote.executable.display(),
+            "\"$HOME/.local/share/herdr-tui/bin/herdr\""
+        );
+        assert!(remote_install_prepare_script(&remote)
+            .contains("dest=\"$HOME/.local/share/herdr-tui/bin/herdr\""));
+    }
+
+    #[test]
+    fn the_remote_bridge_starts_its_server_on_core_with_sharing_and_the_session() {
+        let remote = RemoteHerdr::for_platform(linux());
+        let env = "env HERDR_CORE_BACKEND=1 HERDR_CORE_REQUIRED=1 HERDR_SHARE_LAYOUT=1 HERDR_CORE_SESSION=";
+        let bridge = remote.executable.bridge_command("default");
+        assert!(bridge.contains(&format!("exec {env}default ")), "{bridge}");
+        let named = remote.executable.saved_bridge_command("work");
+        assert!(named.starts_with(&format!("exec {env}work ")), "{named}");
+        assert!(
+            named.contains("--session work remote-client-bridge"),
+            "{named}"
+        );
+        let idle = remote
+            .executable
+            .bridge_command_with_idle_timeout("default", true);
+        assert!(idle.contains(&format!("exec {env}default ")), "{idle}");
+    }
+
+    #[test]
+    fn a_fork_server_status_reports_its_build_backend_sharing_and_session() {
+        let status = parse_remote_server_status_json(
+            r#"{"running":true,"version":"0.9.5","capabilities":{"live_handoff":false,"detached_server_daemon":true,"endpoint_protocol_generation":1,"surface_interest":true,"health_check":true,"build":{"fork":"herdr-tui","commit":"abc"},"core_backend":true,"shared_layout":true},"backend":{"kind":"core","core_version":"0.1.23","core_session":"default"}}"#,
+        )
+        .unwrap();
+        let RemoteServerStatus::Running { observed, .. } = status else {
+            panic!("expected a running server");
+        };
+        assert!(observed.is_fork());
+        assert_eq!(observed.commit.as_deref(), Some("abc"));
+        assert_eq!(
+            observed.restart_command(),
+            super::super::readiness::RestartCommand::Detach
+        );
+        assert_eq!(
+            super::super::readiness::running_server_problem(
+                &super::super::readiness::ServerExpectation::for_remote_session("default"),
+                &observed,
+                "default",
+                "herdr",
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn the_api_discovery_script_skips_binaries_without_the_fork_marker() {
+        let script = posix_remote_api_discovery_script(&linux(), "default");
+        assert!(
+            script.contains(r#"status client --json </dev/null 2>/dev/null | grep -q '"fork":"herdr-tui"' || continue"#),
+            "{script}"
+        );
+        let fork_path = script.find(".local/share/herdr-tui/bin/herdr").unwrap();
+        let path_lookup = script.find("command -v herdr").unwrap();
+        assert!(fork_path < path_lookup, "{script}");
     }
 }

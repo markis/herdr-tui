@@ -6889,6 +6889,24 @@
           ],
           "type": "string"
         },
+        "BuildIdentity": {
+          "description": "A build of the herdr-tui fork.",
+          "properties": {
+            "commit": {
+              "description": "The git commit it was built from, or `unknown`.",
+              "type": "string"
+            },
+            "fork": {
+              "description": "Always `herdr-tui`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "fork",
+            "commit"
+          ],
+          "type": "object"
+        },
         "ClientWindowTitleReason": {
           "enum": [
             "set",
@@ -10600,6 +10618,24 @@
         },
         "ServerCapabilities": {
           "properties": {
+            "build": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/BuildIdentity"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Which build this server is; absent on upstream herdr."
+            },
+            "core_backend": {
+              "description": "Whether pane programs run in herdr-core terminals.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "detached_server_daemon": {
               "default": false,
               "type": "boolean"
@@ -10620,6 +10656,13 @@
             },
             "live_handoff": {
               "type": "boolean"
+            },
+            "shared_layout": {
+              "description": "Whether workspaces live in herdr-app's shared layout document.",
+              "type": [
+                "boolean",
+                "null"
+              ]
             },
             "ssh_agent_registration": {
               "default": false,

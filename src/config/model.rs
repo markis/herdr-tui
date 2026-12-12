@@ -1057,7 +1057,7 @@ pub struct CoreConfig {
     pub enabled: bool,
     /// Keep every workspace in herdr-app's layout (the core's `herdr-app` document), shared
     /// both ways; session.json then keeps only private data. Only used when panes run on
-    /// herdr-core. Read at server start. Default: false.
+    /// herdr-core. Read at server start; `HERDR_SHARE_LAYOUT=1` or `0` overrides it. Default: false.
     pub share_layout: bool,
 }
 

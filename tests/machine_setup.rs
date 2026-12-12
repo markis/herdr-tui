@@ -48,21 +48,33 @@ case "$script" in
         echo candidates >>"$FAKE_ROOT/probes"
         if [ "$FAKE_INSTALLED" != missing ]; then echo /home/remote/.local/bin/herdr; fi ;;
     *'status client --json'*)
+        case "$script" in
+            *'.local/share/herdr-tui/bin/herdr'*) [ -f "$FAKE_ROOT/installed" ] || exit 1 ;;
+        esac
         if [ "$FAKE_INSTALLED" = new ] || [ -f "$FAKE_ROOT/installed" ]; then
             printf '%s\n' "$FAKE_CLIENT_STATUS"
+        elif [ "$FAKE_INSTALLED" = stale ]; then
+            printf '%s\n' "$FAKE_CLIENT_STATUS" | sed 's/"commit":"[^"]*"/"commit":"0000stale000"/'
         else
             echo '{"version":"0.8.2","protocol":20}'
         fi ;;
     *'status server --json'*)
+        caps='"live_handoff":false,"detached_server_daemon":true,"endpoint_protocol_generation":1,"surface_interest":true,"health_check":true'
+        fork='"build":{"fork":"herdr-tui","commit":"0000stale000"}'
         if [ -f "$FAKE_ROOT/stopped" ]; then
             echo '{"running":false}'
+        elif [ "$FAKE_SERVER" = upstream ]; then
+            echo "{\"running\":true,\"version\":\"0.9.5\",\"capabilities\":{$caps}}"
+        elif [ "$FAKE_SERVER" = fork-core ]; then
+            echo "{\"running\":true,\"version\":\"0.9.5\",\"capabilities\":{$caps,$fork,\"core_backend\":true,\"shared_layout\":true},\"backend\":{\"kind\":\"core\",\"core_session\":\"default\"}}"
         elif [ "$FAKE_STRICT_HOST_KEY_FAILURE" = yes ]; then
-            echo '{"running":true,"version":"0.8.2","capabilities":{"live_handoff":true,"detached_server_daemon":true,"endpoint_protocol_generation":1,"surface_interest":true,"health_check":true}}'
+            echo "{\"running\":true,\"version\":\"0.8.2\",\"capabilities\":{$caps,$fork}}"
         else
-            echo '{"running":true,"version":"0.8.2","capabilities":{"live_handoff":true,"detached_server_daemon":true}}'
+            echo "{\"running\":true,\"version\":\"0.8.2\",\"capabilities\":{\"live_handoff\":true,\"detached_server_daemon\":true,$fork}}"
         fi ;;
     *'server live-handoff'*) echo handoff >>"$FAKE_ROOT/actions"; exit 1 ;;
     *'server stop'*) echo stop >>"$FAKE_ROOT/actions"; touch "$FAKE_ROOT/stopped" ;;
+    *'server detach'*) echo detach >>"$FAKE_ROOT/actions"; touch "$FAKE_ROOT/stopped" ;;
     *'session list --json'*)
         echo sessions >>"$FAKE_ROOT/probes"
         if [ "$FAKE_SESSIONS" = failed ]; then echo 'session query denied' >&2; exit 1; fi
@@ -70,7 +82,7 @@ case "$script" in
     *'remote-client-bridge'*)
         printf '%s\n' "$script" >"$FAKE_ROOT/start-command"
         echo start >>"$FAKE_ROOT/actions"; echo 'test startup failure' >&2; exit 1 ;;
-    *'mkdir -p'*) printf '/fake/tmp\000/fake/herdr\000' ;;
+    *'mkdir -p'*) printf '%s\n' "$script" >"$FAKE_ROOT/install-script"; printf '/fake/tmp\000/fake/herdr\000' ;;
     *'chmod 755'*) echo install >>"$FAKE_ROOT/actions"; touch "$FAKE_ROOT/installed" ;;
     *'command -v herdr'*) if [ "$FAKE_INSTALLED" != missing ]; then echo /home/remote/.local/bin/herdr; fi ;;
     *'test -x '*) exit 1 ;;
@@ -79,6 +91,7 @@ esac
 "#;
 
 struct SetupResult {
+    install_script: String,
     output: String,
     actions: String,
     prompts: usize,
@@ -96,6 +109,7 @@ struct SetupOptions<'a> {
     noninteractive: bool,
     windows: bool,
     windows_transport_failure: bool,
+    server: Option<&'a str>,
 }
 
 fn setup(installed: &str, answer: &str, handoff: bool) -> SetupResult {
@@ -187,6 +201,7 @@ fn setup_options(
         if strict_host_key_failure { "yes" } else { "no" },
     );
     command.env("FAKE_WINDOWS", if options.windows { "yes" } else { "no" });
+    command.env("FAKE_SERVER", options.server.unwrap_or("fork-legacy"));
     command.env(
         "FAKE_WINDOWS_TRANSPORT_FAILURE",
         if options.windows_transport_failure {
@@ -276,6 +291,7 @@ fn setup_options(
     let probes = fs::read_to_string(root.join("probes")).unwrap_or_default();
     let command_order = fs::read_to_string(root.join("command-order")).unwrap_or_default();
     let start_command = fs::read_to_string(root.join("start-command")).unwrap_or_default();
+    let install_script = fs::read_to_string(root.join("install-script")).unwrap_or_default();
     // Every scenario either cancels or reaches the intentionally failed startup.
     let saved = root
         .join("state")
@@ -289,6 +305,7 @@ fn setup_options(
     );
     assert!(!timed_out, "setup timed out: {output}");
     SetupResult {
+        install_script,
         output,
         actions,
         prompts,
@@ -576,29 +593,134 @@ fn machine_add_reports_strict_host_key_failure() {
 }
 
 #[test]
-fn machine_setup_old_install_requires_one_explicit_stop_approval() {
-    let result = setup("old", "y\n", false);
-    assert_eq!(result.prompts, 1, "{}", result.output);
+fn machine_setup_leaves_an_upstream_herdr_and_its_server_alone() {
+    // Upstream herdr is on PATH with a compatible server running the requested session.
+    let result = setup_options(
+        "old",
+        "y\n",
+        false,
+        false,
+        SetupOptions {
+            server: Some("upstream"),
+            ..Default::default()
+        },
+    );
+    assert!(!result.success, "{}", result.output);
     assert!(
         result
             .output
-            .contains("This stops active remote pane processes"),
+            .contains("/home/remote/.local/bin/herdr on fake-host is herdr 0.8.2, not herdr-tui; it is left untouched"),
         "{}",
         result.output
     );
-    assert_eq!(
-        result.actions, "install\nstop\nstart\n",
+    // The fork goes to its own directory, never over the upstream binary.
+    assert_eq!(result.actions, "install\n", "{}", result.output);
+    assert!(
+        result
+            .install_script
+            .contains("dest=\"$HOME/.local/share/herdr-tui/bin/herdr\""),
+        "{}",
+        result.install_script
+    );
+    assert!(
+        result.output.contains("is not herdr-tui (version 0.9.5"),
+        "{}",
+        result.output
+    );
+    assert!(result.output.contains("left running"), "{}", result.output);
+}
+
+#[test]
+fn machine_setup_declining_the_fork_install_beside_upstream_changes_nothing() {
+    let result = setup("old", "n\n", false);
+    assert!(result.actions.is_empty(), "{}", result.output);
+    assert!(
+        result.output.contains("machine was not saved"),
         "{}",
         result.output
     );
 }
 
 #[test]
-fn machine_setup_old_install_enter_cancels_without_remote_changes() {
-    let result = setup("old", "\n", false);
+fn machine_setup_updates_a_stale_fork_build_and_restarts_its_core_server_with_detach() {
+    let result = setup_options(
+        "stale",
+        "y\n",
+        false,
+        false,
+        SetupOptions {
+            server: Some("fork-core"),
+            ..Default::default()
+        },
+    );
+    assert_eq!(result.prompts, 1, "{}", result.output);
+    assert!(
+        result
+            .output
+            .contains("is build 0000stale000; this one is build"),
+        "{}",
+        result.output
+    );
+    assert_eq!(
+        result.actions, "install\ndetach\nstart\n",
+        "{}",
+        result.output
+    );
+    assert!(!result.actions.contains("stop"), "{}", result.output);
+    assert!(
+        result
+            .start_command
+            .contains("env HERDR_CORE_BACKEND=1 HERDR_CORE_REQUIRED=1 HERDR_SHARE_LAYOUT=1 HERDR_CORE_SESSION=default "),
+        "{}",
+        result.start_command
+    );
+}
+
+#[test]
+fn machine_setup_declining_a_fork_update_keeps_the_installed_compatible_build() {
+    let result = setup_options(
+        "stale",
+        "n\n",
+        false,
+        false,
+        SetupOptions {
+            server: Some("fork-core"),
+            ..Default::default()
+        },
+    );
+    assert_eq!(result.prompts, 1, "{}", result.output);
+    assert!(
+        result
+            .output
+            .contains("keeping herdr-tui build 0000stale000"),
+        "{}",
+        result.output
+    );
+    assert!(!result.actions.contains("install"), "{}", result.output);
+    assert!(!result.actions.contains("detach"), "{}", result.output);
+    assert!(!result.actions.contains("stop"), "{}", result.output);
+}
+
+#[test]
+fn machine_setup_noninteractive_stale_fork_fails_without_changing_the_host() {
+    let result = setup_options(
+        "stale",
+        "y\n",
+        false,
+        false,
+        SetupOptions {
+            server: Some("fork-core"),
+            noninteractive: true,
+            explicit_session: Some("default"),
+            ..Default::default()
+        },
+    );
+    assert!(!result.success, "{}", result.output);
     assert!(result.actions.is_empty(), "{}", result.output);
     assert!(
-        result.output.contains("machine was not saved"),
+        result
+            .output
+            .contains("nothing was changed there. Run from an interactive terminal"),
         "{}",
         result.output
     );

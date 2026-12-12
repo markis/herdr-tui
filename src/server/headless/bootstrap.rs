@@ -23,9 +23,20 @@ pub fn run_server() -> io::Result<()> {
     #[cfg(unix)]
     let loaded_config = {
         let mut loaded_config = loaded_config;
-        loaded_config.diagnostics.extend(crate::core_backend::start(
-            loaded_config.config.core.enabled,
-        ));
+        let warning = crate::core_backend::start(loaded_config.config.core.enabled);
+        if crate::core_backend::required() && !crate::core_backend::enabled() {
+            let problem = warning.unwrap_or_else(|| "herdr-core is not enabled".to_owned());
+            let reason = format!(
+                "{} is set, so it did not start on local PTYs: {}",
+                crate::core_backend::REQUIRED_ENV_VAR,
+                problem.trim_end_matches("; panes use local PTYs")
+            );
+            crate::server::autodetect::record_startup_failure(&reason);
+            tracing::error!(%reason, "herdr-core is required; not starting on local PTYs");
+            crate::logging::shutdown("server");
+            return Err(io::Error::other(reason));
+        }
+        loaded_config.diagnostics.extend(warning);
         loaded_config
     };
     #[cfg(windows)]

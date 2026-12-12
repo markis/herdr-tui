@@ -82,6 +82,25 @@ fn default_capabilities() -> Option<ServerCapabilities> {
         surface_interest: true,
         health_check: true,
         ssh_agent_registration: false,
+        build: Some(crate::build_info::identity()),
+        core_backend: None,
+        shared_layout: None,
+    })
+}
+
+/// The backend and sharing are chosen after the API socket binds, so they are read per request.
+fn with_runtime_facts(capabilities: Option<ServerCapabilities>) -> Option<ServerCapabilities> {
+    #[cfg(unix)]
+    let (core_backend, shared_layout) = (
+        crate::core_backend::enabled(),
+        crate::core_backend::shared_layout_active(),
+    );
+    #[cfg(not(unix))]
+    let (core_backend, shared_layout) = (false, false);
+    capabilities.map(|capabilities| ServerCapabilities {
+        core_backend: Some(core_backend),
+        shared_layout: Some(shared_layout),
+        ..capabilities
     })
 }
 
@@ -566,7 +585,7 @@ fn handle_request(
             result: ResponseResult::Pong {
                 version: crate::build_info::version(),
                 protocol: crate::protocol::PROTOCOL_VERSION,
-                capabilities,
+                capabilities: with_runtime_facts(capabilities),
                 backend: Some(server_backend()),
             },
         })
@@ -1447,6 +1466,7 @@ mod tests {
                 surface_interest: true,
                 health_check: true,
                 ssh_agent_registration: false,
+                ..Default::default()
             }),
             None,
             None,

@@ -144,6 +144,11 @@ fn print_client_status(json: bool) -> std::io::Result<()> {
         crate::protocol::endpoint::ENDPOINT_PROTOCOL_GENERATION
     );
     println!("binary: {}", current_exe_label());
+    println!(
+        "build: {} {}",
+        crate::build_info::FORK,
+        crate::build_info::commit()
+    );
     Ok(())
 }
 
@@ -167,12 +172,29 @@ fn print_server_status_body(server: &ServerRuntimeStatus, indent: &str) {
                 compatibility_label(*protocol)
             );
             println!("{indent}socket: {}", super::target::socket_label());
+            print_build(capabilities.as_ref(), indent);
             print_backend(backend.as_ref(), indent);
         }
         ServerRuntimeStatus::NotRunning => {
             println!("{indent}status: not running");
             println!("{indent}socket: {}", super::target::socket_label());
         }
+    }
+}
+
+fn print_build(capabilities: Option<&crate::api::schema::ServerCapabilities>, indent: &str) {
+    let Some(capabilities) = capabilities else {
+        return;
+    };
+    match &capabilities.build {
+        Some(build) => println!("{indent}build: {} {}", build.fork, build.commit),
+        None => println!("{indent}build: not herdr-tui"),
+    }
+    if let Some(shared) = capabilities.shared_layout {
+        println!(
+            "{indent}shared_layout: {}",
+            if shared { "on" } else { "off" }
+        );
     }
 }
 
@@ -277,6 +299,7 @@ struct ClientStatusJson {
     remote_bridge_idle_timeout: bool,
     binary: String,
     session: Option<String>,
+    build: crate::api::schema::BuildIdentity,
 }
 
 #[derive(Serialize)]
@@ -304,6 +327,12 @@ struct ServerCapabilitiesJson {
     surface_interest: bool,
     health_check: bool,
     ssh_agent_registration: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    build: Option<crate::api::schema::BuildIdentity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    core_backend: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shared_layout: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -327,6 +356,7 @@ fn client_status_json() -> ClientStatusJson {
         remote_bridge_idle_timeout: crate::platform::REMOTE_BRIDGE_IDLE_TIMEOUT_SUPPORTED,
         binary: current_exe_label(),
         session: crate::session::active_name(),
+        build: crate::build_info::identity(),
     }
 }
 
@@ -351,6 +381,9 @@ fn server_status_json(server: &ServerRuntimeStatus) -> ServerStatusJson {
                     surface_interest: capabilities.surface_interest,
                     health_check: capabilities.health_check,
                     ssh_agent_registration: capabilities.ssh_agent_registration,
+                    build: capabilities.build.clone(),
+                    core_backend: capabilities.core_backend,
+                    shared_layout: capabilities.shared_layout,
                 }),
             backend: backend.clone(),
             compatible: protocol.map(|value| value == crate::protocol::PROTOCOL_VERSION),
@@ -451,6 +484,7 @@ mod tests {
                 surface_interest: true,
                 health_check: true,
                 ssh_agent_registration: false,
+                ..Default::default()
             }),
             backend: Some(crate::api::schema::ServerBackend::pty(None)),
         }

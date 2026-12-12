@@ -38,6 +38,10 @@ use crate::platform::ChildExitReason;
 use crate::pty::actor::PtyReadResult;
 
 pub(crate) const BACKEND_ENV_VAR: &str = "HERDR_CORE_BACKEND";
+/// `1` or `0` overrides `[core] share_layout`, as `HERDR_CORE_BACKEND` does `[core] enabled`.
+pub(crate) const SHARE_LAYOUT_ENV_VAR: &str = "HERDR_SHARE_LAYOUT";
+/// `1` makes a server that cannot use herdr-core exit instead of starting on PTYs.
+pub(crate) const REQUIRED_ENV_VAR: &str = "HERDR_CORE_REQUIRED";
 pub(crate) const SESSION_ENV_VAR: &str = "HERDR_CORE_SESSION";
 /// Path to the `hc` binary, for callers whose PATH does not carry it.
 pub(crate) const BIN_ENV_VAR: &str = "HERDR_CORE_BIN";
@@ -48,7 +52,9 @@ const ISOLATED_SESSION: &str = "t";
 /// In-process unit tests use this scratch session unless `HERDR_CORE_SESSION` names another.
 #[cfg(test)]
 const UNIT_TEST_SESSION: &str = "herdr-test";
-const BIN_NAME: &str = "hc";
+/// `herdr-core` first: `hc machine add --install` always installs it, but adds `hc` only when
+/// no other `hc` exists, so a bare `hc` may be another tool.
+const BIN_NAMES: [&str; 2] = ["herdr-core", "hc"];
 const INSTALL_DIR: &str = ".local/bin";
 const REQUIRED_FEATURES: [&str; 4] = ["framed", "attach", "events", FEATURE_AUTOMATIC_INPUT];
 
@@ -100,6 +106,10 @@ pub(crate) fn enabled() -> bool {
 
 /// `HERDR_CORE_BACKEND=1` or `0` wins over the config; any other value is ignored.
 fn backend_override(value: Option<&OsStr>) -> Option<bool> {
+    bool_override(value)
+}
+
+fn bool_override(value: Option<&OsStr>) -> Option<bool> {
     match value?.to_str()? {
         "1" => Some(true),
         "0" => Some(false),
@@ -109,6 +119,43 @@ fn backend_override(value: Option<&OsStr>) -> Option<bool> {
 
 fn backend_requested(env_value: Option<&OsStr>, config_enabled: bool) -> bool {
     backend_override(env_value).unwrap_or(config_enabled)
+}
+
+/// `[core] share_layout`, unless `HERDR_SHARE_LAYOUT` is `1` or `0`.
+pub(crate) fn share_layout_requested(config_share_layout: bool) -> bool {
+    share_layout_from(
+        std::env::var_os(SHARE_LAYOUT_ENV_VAR).as_deref(),
+        config_share_layout,
+    )
+}
+
+fn share_layout_from(env_value: Option<&OsStr>, config_share_layout: bool) -> bool {
+    bool_override(env_value).unwrap_or(config_share_layout)
+}
+
+/// Whether this server must run on core or not start at all.
+pub(crate) fn required() -> bool {
+    bool_override(std::env::var_os(REQUIRED_ENV_VAR).as_deref()) == Some(true)
+}
+
+static SHARED_LAYOUT: AtomicBool = AtomicBool::new(false);
+
+/// Records whether the server keeps its workspaces in the shared document.
+pub(crate) fn note_shared_layout(active: bool) {
+    SHARED_LAYOUT.store(active, Ordering::Relaxed);
+}
+
+pub(crate) fn shared_layout_active() -> bool {
+    SHARED_LAYOUT.load(Ordering::Relaxed)
+}
+
+/// The herdr-core binary this process would use, if any.
+pub(crate) fn resolve_core_bin() -> Option<PathBuf> {
+    resolve_bin(
+        std::env::var_os(BIN_ENV_VAR),
+        std::env::var_os("PATH"),
+        std::env::var_os("HOME").map(PathBuf::from),
+    )
 }
 
 /// Chooses the server's backend once, probing hc when core is requested.
@@ -194,7 +241,7 @@ pub(crate) fn server_backend() -> ServerBackend {
     }
 }
 
-/// `HERDR_CORE_BIN`, else `hc` on PATH, else the usual install location.
+/// `HERDR_CORE_BIN`, else for each name in `BIN_NAMES`: on PATH, then in the install dir.
 fn resolve_bin(
     explicit: Option<OsString>,
     path: Option<OsString>,
@@ -203,11 +250,21 @@ fn resolve_bin(
     if let Some(explicit) = explicit.filter(|value| !value.is_empty()) {
         return Some(PathBuf::from(explicit));
     }
-    path.iter()
+    let dirs = path
+        .iter()
         .flat_map(std::env::split_paths)
-        .map(|dir| dir.join(BIN_NAME))
-        .chain(home.map(|home| home.join(INSTALL_DIR).join(BIN_NAME)))
+        .chain(home.map(|home| home.join(INSTALL_DIR)))
+        .collect::<Vec<_>>();
+    BIN_NAMES
+        .iter()
+        .flat_map(|name| dirs.iter().map(move |dir| dir.join(name)))
         .find(|candidate| is_executable(candidate))
+}
+
+pub(crate) fn core_bin_missing() -> String {
+    format!(
+        "neither herdr-core nor hc was found (set {BIN_ENV_VAR}, put herdr-core on PATH or install it to ~/{INSTALL_DIR}, for example with `hc machine add <host> --install` from the machine that connects here)"
+    )
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -295,36 +352,35 @@ struct Target {
 
 impl Target {
     fn from_env() -> Result<Self, String> {
-        let bin = resolve_bin(
-            std::env::var_os(BIN_ENV_VAR),
-            std::env::var_os("PATH"),
-            std::env::var_os("HOME").map(PathBuf::from),
-        )
-        .ok_or_else(|| {
-            format!(
-                "hc not found (set {BIN_ENV_VAR}, put hc on PATH or install it to ~/{INSTALL_DIR})"
-            )
-        })?;
-        let state_home = std::env::var_os(ISOLATE_ENV_VAR)
-            .is_some_and(|value| value == "1")
-            .then(|| std::env::var_os("XDG_RUNTIME_DIR"))
-            .flatten()
-            .map(|runtime_dir| PathBuf::from(runtime_dir).join("hc-state"));
-        let explicit = std::env::var(SESSION_ENV_VAR).ok();
-        #[cfg(test)]
-        let explicit = explicit.or_else(|| Some(UNIT_TEST_SESSION.to_owned()));
-        let session = core_session(
-            state_home.is_some(),
-            explicit,
-            crate::session::active_name().as_deref(),
-            cfg!(debug_assertions),
-        );
+        let bin = resolve_core_bin().ok_or_else(core_bin_missing)?;
+        let state_home = isolated_state_home();
         Ok(Self {
             bin,
-            session,
+            session: session_from_env(),
             state_home,
         })
     }
+}
+
+fn isolated_state_home() -> Option<PathBuf> {
+    std::env::var_os(ISOLATE_ENV_VAR)
+        .is_some_and(|value| value == "1")
+        .then(|| std::env::var_os("XDG_RUNTIME_DIR"))
+        .flatten()
+        .map(|runtime_dir| PathBuf::from(runtime_dir).join("hc-state"))
+}
+
+/// The hc session a server started with this process's environment would use.
+pub(crate) fn session_from_env() -> String {
+    let explicit = std::env::var(SESSION_ENV_VAR).ok();
+    #[cfg(test)]
+    let explicit = explicit.or_else(|| Some(UNIT_TEST_SESSION.to_owned()));
+    core_session(
+        isolated_state_home().is_some(),
+        explicit,
+        crate::session::active_name().as_deref(),
+        cfg!(debug_assertions),
+    )
 }
 
 static CONNECTION: Mutex<Option<Arc<Connection>>> = Mutex::new(None);
@@ -1709,12 +1765,7 @@ mod tests {
         let installed = home.join(INSTALL_DIR);
         std::fs::create_dir_all(&on_path).unwrap();
         std::fs::create_dir_all(&installed).unwrap();
-        let make_executable = |dir: &Path| {
-            let bin = dir.join(BIN_NAME);
-            std::fs::write(&bin, "#!/bin/sh\n").unwrap();
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-            bin
-        };
+        let make_executable = |dir: &Path| make_executable(dir, "hc");
         let path = || Some(on_path.clone().into_os_string());
         let empty_path = || Some(root.join("empty").into_os_string());
 
@@ -1738,18 +1789,62 @@ mod tests {
             resolve_bin(Some("/nowhere/hc".into()), path(), Some(home.clone())),
             Some(PathBuf::from("/nowhere/hc"))
         );
-        std::fs::write(on_path.join(BIN_NAME), "").unwrap();
-        std::fs::set_permissions(
-            on_path.join(BIN_NAME),
-            std::fs::Permissions::from_mode(0o644),
-        )
-        .unwrap();
+        std::fs::write(on_path.join("hc"), "").unwrap();
+        std::fs::set_permissions(on_path.join("hc"), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
         assert_eq!(
             resolve_bin(None, path(), None),
             None,
             "a file that is not executable is not hc"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn herdr_core_anywhere_wins_over_hc_anywhere() {
+        let root =
+            std::env::temp_dir().join(format!("herdr-core-resolve-order-{}", std::process::id()));
+        let on_path = root.join("path");
+        let home = root.join("home");
+        let installed = home.join(INSTALL_DIR);
+        std::fs::create_dir_all(&on_path).unwrap();
+        std::fs::create_dir_all(&installed).unwrap();
+        let path = || Some(on_path.clone().into_os_string());
+
+        let hc_on_path = make_executable(&on_path, "hc");
+        assert_eq!(
+            resolve_bin(None, path(), Some(home.clone())),
+            Some(hc_on_path)
+        );
+        let installed_core = make_executable(&installed, "herdr-core");
+        assert_eq!(
+            resolve_bin(None, path(), Some(home.clone())),
+            Some(installed_core),
+            "another tool named hc earlier on PATH must not win over herdr-core"
+        );
+        let core_on_path = make_executable(&on_path, "herdr-core");
+        assert_eq!(
+            resolve_bin(None, path(), Some(home.clone())),
+            Some(core_on_path)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn make_executable(dir: &Path, name: &str) -> PathBuf {
+        let bin = dir.join(name);
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    #[test]
+    fn share_layout_env_overrides_the_config_both_ways() {
+        assert!(!share_layout_from(None, false));
+        assert!(share_layout_from(None, true));
+        assert!(share_layout_from(Some(OsStr::new("1")), false));
+        assert!(!share_layout_from(Some(OsStr::new("0")), true));
+        assert!(share_layout_from(Some(OsStr::new("yes")), true));
+        assert!(!share_layout_from(Some(OsStr::new("")), false));
     }
 
     struct Pane {

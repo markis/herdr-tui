@@ -277,7 +277,11 @@ pub fn wait_for_server_socket(socket_path: &Path, timeout: Duration) -> io::Resu
         std::thread::sleep(SOCKET_POLL_INTERVAL);
     }
 
-    Err(io::Error::new(
+    Err(server_start_timed_out(socket_path, timeout))
+}
+
+fn server_start_timed_out(socket_path: &Path, timeout: Duration) -> io::Error {
+    io::Error::new(
         io::ErrorKind::TimedOut,
         format!(
             "server did not become ready within {}s (socket: {}). The background server may still be starting; try `herdr` again, or check {}",
@@ -285,7 +289,44 @@ pub fn wait_for_server_socket(socket_path: &Path, timeout: Duration) -> io::Resu
             socket_path.display(),
             crate::session::data_dir().join("herdr-server.log").display()
         ),
-    ))
+    )
+}
+
+fn startup_failure_path() -> PathBuf {
+    crate::session::data_dir().join("herdr-server-start-error")
+}
+
+/// Leaves the reason a server refused to start where `spawn_server_and_wait` looks for it.
+pub fn record_startup_failure(reason: &str) {
+    let path = startup_failure_path();
+    if let Err(err) = std::fs::write(&path, reason) {
+        tracing::warn!(path = %path.display(), %err, "could not record the server start failure");
+    }
+}
+
+/// Spawns the server and waits for its client socket, failing early when it records why it
+/// refused to start.
+pub fn spawn_server_and_wait(socket_path: &Path, timeout: Duration) -> io::Result<()> {
+    let failure_path = startup_failure_path();
+    let _ = std::fs::remove_file(&failure_path);
+    spawn_server_daemon()?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if is_server_listening_at(socket_path)? {
+            return Ok(());
+        }
+        if let Ok(reason) = std::fs::read_to_string(&failure_path) {
+            let _ = std::fs::remove_file(&failure_path);
+            return Err(io::Error::other(format!(
+                "herdr server did not start: {}",
+                reason.trim()
+            )));
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(server_start_timed_out(socket_path, timeout));
+        }
+        std::thread::sleep(SOCKET_POLL_INTERVAL);
+    }
 }
 
 // ---------------------------------------------------------------------------

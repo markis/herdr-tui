@@ -70,6 +70,8 @@ impl Base {
             .env_remove("HERDR_CORE_BACKEND")
             .env_remove("HERDR_CORE_SESSION")
             .env_remove("HERDR_CORE_BIN")
+            .env_remove("HERDR_SHARE_LAYOUT")
+            .env_remove("HERDR_CORE_REQUIRED")
             .env_remove("HERDR_CORE_STATE_FROM_RUNTIME_DIR")
             .env_remove("HERDR_CLIENT_SOCKET_PATH")
             .env_remove("HERDR_CONFIG_PATH")
@@ -386,4 +388,74 @@ fn enabled_core_with_a_working_hc_runs_panes_on_core() {
     assert!(status.contains("backend: core\n"), "{status}");
     assert!(status.contains("core_session: t\n"), "{status}");
     base.stop(&mut server);
+}
+
+#[test]
+fn share_layout_env_overrides_the_config_and_status_reports_build_backend_and_sharing() {
+    let Some(hc) = find_hc() else {
+        eprintln!("skipping: hc not found");
+        return;
+    };
+    let hc_arg = hc.display().to_string();
+    for (config, env_value, shared) in [
+        (CORE_ENABLED.to_owned(), "1", true),
+        (format!("{CORE_ENABLED}share_layout = true\n"), "0", false),
+    ] {
+        let base = Base::new(&config);
+        let _core = IsolatedCore {
+            hc: hc.clone(),
+            runtime_dir: base.runtime_dir.clone(),
+        };
+        let envs = [
+            ("HERDR_CORE_BIN", hc_arg.as_str()),
+            ("HERDR_CORE_STATE_FROM_RUNTIME_DIR", "1"),
+            ("HERDR_SHARE_LAYOUT", env_value),
+        ];
+        let mut server = base.start_server(&envs);
+
+        let capabilities = base.api("ping", json!({}))["capabilities"].clone();
+        assert_eq!(capabilities["core_backend"], true, "{capabilities}");
+        assert_eq!(capabilities["shared_layout"], shared, "{capabilities}");
+        assert_eq!(capabilities["build"]["fork"], "herdr-tui", "{capabilities}");
+        assert!(
+            capabilities["build"]["commit"]
+                .as_str()
+                .is_some_and(|commit| !commit.is_empty()),
+            "{capabilities}"
+        );
+        let status = base.status_server(&envs);
+        assert!(status.contains("build: herdr-tui "), "{status}");
+        assert!(
+            status.contains(if shared {
+                "shared_layout: on\n"
+            } else {
+                "shared_layout: off\n"
+            }),
+            "{status}"
+        );
+        base.stop(&mut server);
+    }
+}
+
+#[test]
+fn a_server_that_requires_core_refuses_to_start_on_ptys() {
+    let base = Base::new("");
+    let output = base
+        .command(&[
+            ("HERDR_CORE_BACKEND", "1"),
+            ("HERDR_CORE_REQUIRED", "1"),
+            ("HERDR_CORE_BIN", MISSING_HC),
+        ])
+        .arg("server")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("HERDR_CORE_REQUIRED is set, so it did not start on local PTYs")
+            && stderr.contains(MISSING_HC),
+        "{stderr}"
+    );
+    assert!(!base.socket.exists(), "no API socket may be left behind");
 }

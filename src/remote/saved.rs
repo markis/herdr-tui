@@ -174,6 +174,9 @@ pub(crate) fn saved_ssh_failure_needs_attention(error: &io::Error) -> bool {
         "install or update",
         "protocol",
         "handshake",
+        // A remote that is not this fork, or a fork server that does not match.
+        "herdr-tui",
+        "herdr-core",
     ]
     .iter()
     .any(|needle| message.contains(needle))
@@ -236,6 +239,9 @@ mod tests {
             "Host key verification failed",
             "matching Herdr is not ready; install or update",
             "handshake rejected",
+            "the herdr server running session `default` is not herdr-tui (version 0.9.5, no fork marker)",
+            "the herdr-tui server running session `default` was started without layout sharing",
+            "cannot start the remote herdr server on herdr-core: neither herdr-core nor hc was found",
         ] {
             assert!(saved_ssh_failure_needs_attention(&io::Error::other(
                 message

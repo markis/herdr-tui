@@ -2848,6 +2848,7 @@ mod tests {
                 surface_interest: true,
                 health_check: true,
                 ssh_agent_registration: false,
+                ..Default::default()
             }),
             backend: None,
         };
@@ -2924,6 +2925,7 @@ mod tests {
                     surface_interest: true,
                     health_check: true,
                     ssh_agent_registration: false,
+                    ..Default::default()
                 }),
                 backend: None,
             },
@@ -3128,6 +3130,7 @@ mod tests {
                     surface_interest: true,
                     health_check: true,
                     ssh_agent_registration: false,
+                    ..Default::default()
                 }),
                 backend: None,
             },

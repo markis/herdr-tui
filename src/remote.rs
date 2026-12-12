@@ -2,6 +2,7 @@ mod args;
 mod attach;
 mod host;
 mod process;
+mod readiness;
 mod restart_policy;
 mod saved;
 #[cfg(unix)]

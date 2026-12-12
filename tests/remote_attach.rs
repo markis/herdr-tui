@@ -182,3 +182,220 @@ exit 255
     );
     assert!(!status.success());
 }
+
+// A remote with a `herdr` on PATH and a server for session `default`. Every action is recorded;
+// the bridge itself always fails, so no client ever attaches.
+const READINESS_SSH: &str = r#"#!/bin/sh
+for arg do last=$arg; done
+case "$*" in
+    *powershell.exe*) exit 1 ;;
+esac
+if [ "$last" = 'command -v herdr' ]; then echo /home/remote/.local/bin/herdr; exit 0; fi
+case "$last" in
+    'tee '*) cat >/dev/null; exit 0 ;;
+    *'herdr-remote-output-ready:1'*) script=$last ;;
+    *) script=$(cat) ;;
+esac
+printf '\n%s\n' 'herdr-remote-output-ready:1'
+caps='"live_handoff":false,"detached_server_daemon":true,"endpoint_protocol_generation":1,"surface_interest":true,"health_check":true'
+case "$script" in
+    *'uname -s'*) uname -s; uname -m ;;
+    *'version='*) echo /home/remote/.local/bin/herdr ;;
+    *'status client --json'*)
+        case "$script" in
+            *'.local/share/herdr-tui/bin/herdr'*) [ -f "$FAKE_ROOT/installed" ] || exit 1 ;;
+        esac
+        if [ "$FAKE_BINARY" = upstream ]; then
+            echo '{"version":"0.9.5","protocol":22,"endpoint_protocol_generation":1,"endpoint_capabilities":["surface_interest","presentation_effects_fence","health_check"],"remote_host_bridge":true}'
+        elif [ "$FAKE_BINARY" = stale ]; then
+            printf '%s\n' "$FAKE_CLIENT_STATUS" | sed 's/"commit":"[^"]*"/"commit":"0000stale000"/'
+        else
+            printf '%s\n' "$FAKE_CLIENT_STATUS"
+        fi ;;
+    *'status server --json'*)
+        if [ "$FAKE_SERVER" = upstream ]; then
+            echo "{\"running\":true,\"version\":\"0.9.5\",\"capabilities\":{$caps}}"
+        else
+            echo "{\"running\":true,\"version\":\"0.9.5\",\"capabilities\":{$caps,\"build\":{\"fork\":\"herdr-tui\",\"commit\":\"0000stale000\"},\"core_backend\":true,\"shared_layout\":true},\"backend\":{\"kind\":\"core\",\"core_session\":\"default\"}}"
+        fi ;;
+    *'server stop'*) echo stop >>"$FAKE_ROOT/actions" ;;
+    *'server detach'*) echo detach >>"$FAKE_ROOT/actions" ;;
+    *'remote-client-bridge'*)
+        printf '%s\n' "$script" >"$FAKE_ROOT/start-command"
+        echo start >>"$FAKE_ROOT/actions"; echo 'test bridge failure' >&2; exit 1 ;;
+    *'mkdir -p'*) echo install >>"$FAKE_ROOT/actions"; printf '/fake/tmp\000/fake/herdr\000' ;;
+    *'chmod 755'*) touch "$FAKE_ROOT/installed" ;;
+    *'command -v herdr'*) echo /home/remote/.local/bin/herdr ;;
+    *) echo "unexpected fake SSH script: $script" >&2; exit 1 ;;
+esac
+"#;
+
+struct ReadinessRun {
+    output: String,
+    actions: String,
+    start_command: String,
+    success: bool,
+}
+
+/// Runs `herdr --remote fake-host` in a terminal whose stdin is not one, so the client can start
+/// but nothing on the host may be changed without approval.
+fn remote_readiness(binary: &str, server: &str) -> ReadinessRun {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock after Unix epoch")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "herdr-remote-ready-{}-{binary}-{server}-{nonce}",
+        std::process::id()
+    ));
+    let cleanup = TestCleanup {
+        temp_dir: root.clone(),
+        child: None,
+        reader: None,
+    };
+    let app = if cfg!(debug_assertions) {
+        "herdr-dev"
+    } else {
+        "herdr"
+    };
+    fs::create_dir_all(root.join("bin")).expect("create fake bin");
+    fs::create_dir_all(root.join("config").join(app)).expect("create config");
+    fs::write(
+        root.join("config").join(app).join("config.toml"),
+        "onboarding = false\n[remote]\nmanage_ssh_config = false\n",
+    )
+    .expect("write config");
+    fs::write(root.join("bin/ssh"), READINESS_SSH).expect("write fake ssh");
+    fs::set_permissions(root.join("bin/ssh"), fs::Permissions::from_mode(0o755))
+        .expect("make fake ssh executable");
+    let client_status = Command::new(env!("CARGO_BIN_EXE_herdr"))
+        .args(["status", "client", "--json"])
+        .output()
+        .expect("read local client status");
+    let mut command = portable_pty::CommandBuilder::new("/bin/sh");
+    command.args(["-c", "exec \"$@\" </dev/null", "sh"]);
+    command.args([env!("CARGO_BIN_EXE_herdr"), "--remote", "fake-host"]);
+    command.env_clear();
+    for (key, value) in [
+        (
+            "PATH",
+            format!("{}:/usr/bin:/bin", root.join("bin").display()),
+        ),
+        ("HOME", root.display().to_string()),
+        ("TERM", "xterm-256color".to_owned()),
+        ("XDG_CONFIG_HOME", root.join("config").display().to_string()),
+        ("XDG_STATE_HOME", root.join("state").display().to_string()),
+        ("XDG_RUNTIME_DIR", root.display().to_string()),
+        ("FAKE_ROOT", root.display().to_string()),
+        ("FAKE_BINARY", binary.to_owned()),
+        ("FAKE_SERVER", server.to_owned()),
+        (
+            "FAKE_CLIENT_STATUS",
+            String::from_utf8(client_status.stdout).expect("utf-8 client status"),
+        ),
+    ] {
+        command.env(key, value);
+    }
+    let pair = portable_pty::native_pty_system()
+        .openpty(portable_pty::PtySize::default())
+        .expect("open pty");
+    let mut child = pair
+        .slave
+        .spawn_command(command)
+        .expect("run herdr --remote");
+    drop(pair.slave);
+    let mut reader = pair.master.try_clone_reader().expect("pty reader");
+    let (tx, rx) = mpsc::channel();
+    let reading = thread::spawn(move || {
+        let mut buffer = [0; 4096];
+        while let Ok(len) = reader.read(&mut buffer) {
+            if len == 0 || tx.send(buffer[..len].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut output = String::new();
+    loop {
+        match rx.recv_timeout(Duration::from_secs(20)) {
+            Ok(bytes) => output.push_str(&String::from_utf8_lossy(&bytes)),
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                child.kill().expect("kill timed-out herdr");
+                panic!("herdr --remote timed out: {output}");
+            }
+        }
+    }
+    let status = child.wait().expect("wait for herdr --remote");
+    drop(pair.master);
+    reading.join().expect("join pty reader");
+    let read = |name: &str| fs::read_to_string(root.join(name)).unwrap_or_default();
+    let run = ReadinessRun {
+        output,
+        actions: read("actions"),
+        start_command: read("start-command"),
+        success: status.success(),
+    };
+    drop(cleanup);
+    run
+}
+
+#[test]
+fn an_upstream_herdr_on_the_remote_is_rejected_and_left_alone() {
+    // Upstream first on PATH with a compatible server: the case today's check would accept.
+    let run = remote_readiness("upstream", "upstream");
+    assert!(!run.success, "{}", run.output);
+    assert!(
+        run.output
+            .contains("/home/remote/.local/bin/herdr on fake-host is herdr 0.9.5, not herdr-tui; it is left untouched"),
+        "{}",
+        run.output
+    );
+    assert!(
+        run.output
+            .contains("interactive terminal to approve installation"),
+        "{}",
+        run.output
+    );
+    assert!(run.actions.is_empty(), "{}", run.actions);
+
+    // With this fork installed, an upstream server holding the session is still left running.
+    let run = remote_readiness("fork", "upstream");
+    assert!(!run.success, "{}", run.output);
+    assert!(
+        run.output.contains("is not herdr-tui (version 0.9.5"),
+        "{}",
+        run.output
+    );
+    assert!(run.output.contains("left running"), "{}", run.output);
+    assert!(run.actions.is_empty(), "{}", run.actions);
+}
+
+#[test]
+fn a_fork_remote_is_accepted_and_its_bridge_forces_core_sharing_and_session() {
+    let run = remote_readiness("fork", "fork-core");
+    assert_eq!(run.actions, "start\n", "{}", run.output);
+    assert!(
+        run.start_command.contains(
+            "exec env HERDR_CORE_BACKEND=1 HERDR_CORE_REQUIRED=1 HERDR_SHARE_LAYOUT=1 HERDR_CORE_SESSION=default /home/remote/.local/bin/herdr remote-client-bridge"
+        ),
+        "{}",
+        run.start_command
+    );
+}
+
+#[test]
+fn a_stale_fork_build_needs_an_interactive_update_and_changes_nothing_without_one() {
+    let run = remote_readiness("stale", "fork-core");
+    assert!(!run.success, "{}", run.output);
+    assert!(
+        run.output.contains("is build 0000stale000 and this one is"),
+        "{}",
+        run.output
+    );
+    assert!(
+        run.output.contains("nothing was changed there"),
+        "{}",
+        run.output
+    );
+    assert!(run.actions.is_empty(), "{}", run.actions);
+}

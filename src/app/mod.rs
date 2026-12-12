@@ -71,15 +71,17 @@ pub(crate) struct OverlayPaneState {
     temp_files: Vec<std::path::PathBuf>,
 }
 
-/// The write side of layout sharing: on with the core backend and `[core] share_layout`.
+/// The write side of layout sharing: on with the core backend and `[core] share_layout`
+/// (or `HERDR_SHARE_LAYOUT`).
 fn shared_layout_writes(
     restore_session: bool,
     share_layout: bool,
 ) -> crate::shared_layout::write::SharedWrites {
     #[cfg(unix)]
-    let backend: Option<Box<dyn crate::shared_layout::write::SharedBackend>> =
-        (restore_session && share_layout && crate::core_backend::enabled())
-            .then(|| Box::new(crate::shared_layout::write::CoreBackend) as _);
+    let backend: Option<Box<dyn crate::shared_layout::write::SharedBackend>> = (restore_session
+        && crate::core_backend::share_layout_requested(share_layout)
+        && crate::core_backend::enabled())
+    .then(|| Box::new(crate::shared_layout::write::CoreBackend) as _);
     #[cfg(not(unix))]
     let backend = {
         let _ = (restore_session, share_layout);
@@ -481,8 +483,11 @@ impl App {
         }
         // With sharing on, the document holds the layout; saved workspaces only seed or import.
         #[cfg(unix)]
-        let sharing =
-            policy.restore_session && config.core.share_layout && crate::core_backend::enabled();
+        let sharing = policy.restore_session
+            && crate::core_backend::share_layout_requested(config.core.share_layout)
+            && crate::core_backend::enabled();
+        #[cfg(unix)]
+        crate::core_backend::note_shared_layout(sharing);
         #[cfg(not(unix))]
         let sharing = false;
         let mut snapshot = snapshot;
