@@ -166,7 +166,15 @@ Stages:
 1. **Read-only mirror**: done 2026-12-11. herdr-app spaces appear as workspaces marked `⇄`, terminals attach by address, other block types are placeholders.
 2. **Writes on shared workspaces**: done 2026-12-11. Split, close, rename, swap, move and resize for panes; new, rename, move and close for tabs; rename, move and close for spaces. Panes the TUI starts there carry herdr's pane environment and herdr-app's labels. Checked by tests playing herdr-app against an isolated core (including a concurrent foreign write), by decoding 24 TUI-written documents with herdr-app's own document types, and by hand through the TUI. Not yet run against the real herdr-app.
 3. **TUI workspaces live in the document**: done 2026-12-11. With sharing on, every workspace is a space: `workspace create` and `worktree create/open` write a space (worktree grouping kept in the space's `herdr_tui` field); an empty document is seeded from the saved TUI layout; if both exist nothing is merged and `herdr layout import` appends the saved workspaces once. `herdr server detach` ends the server and leaves programs running. After `herdr server stop` the next start brings every saved pane back with a fresh shell in its folder, recreating anything herdr-app pruned in between, and resumes agents once; after a detach or crash nothing is revived and a pane whose terminal is gone is removed. Unplaced live terminals appear in an "unassigned" sidebar group (`herdr terminal unplaced`) and can be placed into a tab (`herdr terminal place`). Checked by tests playing herdr-app against isolated cores and by hand from the CLI on a scratch core. The owner ran the TUI against the real herdr-app session on 2026-12-11 and reported that everything looked good; which actions were exercised was not recorded.
-4. **Remote machines.** Not started.
+4. **Remote machines.** Designed (`.local/prd/m4/wx-remote-design.md`) and spiked on one real machine on 2026-12-11; not built. Design: each remote runs this fork's core-backed herdr server with sharing on, writing that machine's own `herdr-app` document, which herdr-app reads through the local core; herdr's machine list becomes an overlay on core's.
+   - Spike on a Linux x86_64 host (hc 0.1.23, 31 ms round trip), in a throwaway `spike` session there and a scratch core here. The fork built from source there with Rust 1.96.1 and Zig 0.16.0.
+     - A workspace and split made by the fork on the remote were readable from here through the local core, addresses included.
+     - A space written from here through the local core appeared in the remote fork's server with its pane attached and its title.
+     - `server detach` and restart on the remote kept the same shell pid and left the document version unchanged.
+     - An agent report from inside a remote pane registered in the remote server.
+     - Keystroke echo, 200 samples: herdr-core relay p50 29.8 ms, p95 34.2 ms; plain SSH p50 45.4 ms, p95 51.5 ms.
+   - Not exercised: the TUI attached to the remote through herdr's SSH bridge (so no bridge latency figure), herdr-app looking at the result, concurrent edits from both clients, network drops, and updating the remote binary.
+   - Found: the host already has upstream herdr 0.9.5 on PATH with a server running. Today's bridge would pick that binary, because its compatibility check cannot tell the fork from upstream. Stage 4.1 must fix that before the bridge is pointed at such a host.
 
 Known limits of stages 1 to 3:
 
@@ -217,7 +225,7 @@ These cannot match today's behavior without changing core. All rows were accepte
 | Today | On core | Proposed handling |
 | --- | --- | --- |
 | Server restart ends pane processes. | Daemon and core restarts keep them. | Accept; strictly better. `herdr server stop` must still end panes, so it kills the session's terminals explicitly. |
-| Live handoff (`--handoff`), 64-pane batches. | Not needed. | Flags accepted as no-ops with a notice. |
+| Live handoff (`--handoff`), 64-pane batches. | Not needed. | Removed 2026-12-11 (about 7,300 lines). `--handoff` prints one notice and is otherwise ignored; `server.live_handoff` answers `live_handoff_unsupported`. |
 | herdr's own SSH bridge: temporary SSH config, `ControlPersist 600`, idle bridge cleanup after 1 minute, `remote.manage_ssh_config`. | Core owns SSH and reconnect timing (2, 5, then 10-minute retries on auth failure). | Superseded 2026-12-11: herdr's SSH bridge is kept for remote sessions (section 6.5), so its timings and `remote.manage_ssh_config` stay as today. Core's timings apply only to core's own machine connection. New deviation: two SSH sessions per machine. |
 | Scrollback limit `advanced.scrollback_limit_bytes` per pane. | History is owned by core holders. | Apply the limit to the client and daemon screen models; note that core's own retention is separate. |
 | Detach key for direct attach is `ctrl+b q`. | `hc attach` uses `ctrl+\`. | `herdr terminal attach` keeps `ctrl+b q` by implementing its own viewer; `hc attach` is unchanged. |
