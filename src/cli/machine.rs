@@ -279,10 +279,24 @@ fn list(args: &[String]) -> std::io::Result<i32> {
 #[cfg(unix)]
 fn cached_rows(catalog: &EndpointCatalog, error: &str) -> Vec<MachineListRow> {
     eprintln!("herdr-core is unavailable ({error}); showing the saved list");
+    let core_only = catalog.core_only.iter().map(|machine| MachineListRow {
+        id: None,
+        label: machine.name.clone(),
+        target: String::new(),
+        session: String::new(),
+        enabled: false,
+        selected: false,
+        state: machine.core_state.clone(),
+        version: None,
+        via: machine.reach == crate::client::endpoint::CoreOnlyReach::Via,
+        herdr: Some(CORE_ONLY),
+        note: machine.core_why.clone(),
+    });
     catalog
         .ssh
         .iter()
         .map(|profile| MachineListRow::cached(catalog, profile))
+        .chain(core_only)
         .collect()
 }
 

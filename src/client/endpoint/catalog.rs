@@ -194,6 +194,76 @@ pub(crate) fn bounded_text(text: &str) -> String {
     line
 }
 
+/// How herdr-core reaches a machine that herdr's SSH bridge cannot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CoreOnlyReach {
+    /// Through a `--via` command.
+    Via,
+    /// As a member of the herdr-core network.
+    Network,
+}
+
+impl CoreOnlyReach {
+    /// The short reason a machine row gives for not attaching.
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::Via => {
+                "herdr-core reaches it through a --via command, which herdr's SSH bridge cannot use"
+            }
+            Self::Network => {
+                "it is a herdr-core network device, which herdr's SSH bridge cannot reach"
+            }
+        }
+    }
+}
+
+/// A core machine listed for the sidebar but not attachable: no saved SSH profile stands for it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CoreOnlyMachine {
+    /// Kept while core keeps the machine, so the sidebar row keeps its identity.
+    pub(crate) id: ProfileId,
+    pub(crate) core_id: String,
+    pub(crate) name: String,
+    pub(crate) reach: CoreOnlyReach,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) core_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) core_why: Option<String>,
+}
+
+impl CoreOnlyMachine {
+    fn of(machine: &CoreMachine, id: ProfileId) -> Option<Self> {
+        let reach = if machine.via {
+            CoreOnlyReach::Via
+        } else if machine.network {
+            CoreOnlyReach::Network
+        } else {
+            return None;
+        };
+        let short = |value: &str| {
+            !value.is_empty()
+                && value.len() <= MAX_LABEL_BYTES
+                && !value.chars().any(char::is_control)
+        };
+        (short(&machine.id) && short(&machine.name)).then(|| Self {
+            id,
+            core_id: machine.id.clone(),
+            name: machine.name.clone(),
+            reach,
+            core_state: machine.state.as_deref().map(bounded_text),
+            core_why: machine.why.as_deref().map(bounded_text),
+        })
+    }
+
+    pub(crate) fn core_machine_state(&self) -> Option<crate::core_machines::CoreMachineState> {
+        self.core_state
+            .as_deref()
+            .map(crate::core_machines::CoreMachineState::parse)
+    }
+}
+
 /// A profile that needs a core machine created for it during migration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CoreAddRequest {
@@ -215,6 +285,9 @@ pub(crate) struct EndpointCatalog {
     pub(crate) selected_profile: Option<ProfileId>,
     #[serde(default)]
     pub(crate) ssh: Vec<SavedSshEndpoint>,
+    /// Core machines herdr lists but cannot attach to, in core's order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) core_only: Vec<CoreOnlyMachine>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -231,6 +304,7 @@ impl Default for EndpointCatalog {
             core_id: None,
             selected_profile: None,
             ssh: Vec::new(),
+            core_only: Vec::new(),
         }
     }
 }
@@ -238,6 +312,11 @@ impl Default for EndpointCatalog {
 impl EndpointCatalog {
     pub(crate) fn load() -> Result<Self, String> {
         Self::load_from_paths(&catalog_path(), &selection_path())
+    }
+
+    /// The saved machines and the core-only ones, without this client's selection.
+    pub(crate) fn load_listing() -> Result<Self, String> {
+        Self::load_from_path(&catalog_path())
     }
 
     pub(crate) fn load_profiles() -> Result<Vec<SavedSshEndpoint>, String> {
@@ -467,6 +546,19 @@ impl EndpointCatalog {
                 profile.observe(machine);
             }
         }
+        let previous = std::mem::take(&mut self.core_only);
+        self.core_only = machines
+            .iter()
+            .filter(|machine| !machine.bridgeable() && !machine.temporary)
+            .take(MAX_PROFILES)
+            .filter_map(|machine| {
+                let id = previous
+                    .iter()
+                    .find(|known| known.core_id == machine.id)
+                    .map_or_else(ProfileId::generate, |known| known.id.clone());
+                CoreOnlyMachine::of(machine, id)
+            })
+            .collect();
         for machine in machines {
             if !machine.bridgeable() || machine.temporary || self.linked(&machine.id).is_some() {
                 continue;
@@ -599,6 +691,32 @@ impl EndpointCatalog {
             profile.validate()?;
             if !ids.insert(profile.id.clone()) {
                 return Err(format!("duplicate endpoint profile id {}", profile.id));
+            }
+        }
+        if self.core_only.len() > MAX_PROFILES {
+            return Err(format!(
+                "endpoint catalog lists more than {MAX_PROFILES} core-only machines"
+            ));
+        }
+        for machine in &self.core_only {
+            let valid = CoreOnlyMachine::of(
+                &CoreMachine {
+                    id: machine.core_id.clone(),
+                    name: machine.name.clone(),
+                    target: String::new(),
+                    via: machine.reach == CoreOnlyReach::Via,
+                    temporary: false,
+                    session: None,
+                    network: machine.reach == CoreOnlyReach::Network,
+                    state: machine.core_state.clone(),
+                    why: machine.core_why.clone(),
+                    version: None,
+                },
+                machine.id.clone(),
+            )
+            .is_some_and(|checked| checked == *machine);
+            if !valid || !ids.insert(machine.id.clone()) {
+                return Err(format!("invalid core-only machine {}", machine.id));
             }
         }
         if self.selected_profile.as_ref().is_some_and(|selected| {
@@ -1150,5 +1268,29 @@ mod tests {
         assert_eq!(catalog.ssh.len(), 1);
         assert_eq!(catalog.ssh[0].id, plain);
         assert_eq!(catalog.selected_profile, None);
+    }
+
+    #[test]
+    fn core_only_machines_round_trip_and_bad_ones_are_rejected() {
+        let path = path("core-only");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let mut via = core_machine("m7", "wsl", "wsl.exe -d Ubuntu -e sh -c", None);
+        via.via = true;
+        via.state = Some("connected".into());
+        let mut catalog = EndpointCatalog::default();
+        catalog.apply_core_list(&[via]);
+        assert!(catalog.ssh.is_empty());
+        assert_eq!(catalog.core_only.len(), 1);
+        assert_eq!(catalog.core_only[0].reach, CoreOnlyReach::Via);
+        catalog.store_to_path(&path).unwrap();
+        assert_eq!(EndpointCatalog::load_from_path(&path).unwrap(), catalog);
+
+        let mut duplicate = catalog.clone();
+        duplicate.core_only.push(duplicate.core_only[0].clone());
+        duplicate.store_to_path(&path).unwrap_err();
+        let mut control = catalog.clone();
+        control.core_only[0].name = "bad\nname".into();
+        control.store_to_path(&path).unwrap_err();
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }

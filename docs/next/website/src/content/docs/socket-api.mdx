@@ -112,6 +112,8 @@ Raw socket method names use dot notation:
 | Integrations | `integration.install`, `integration.uninstall` |
 | Plugins | `plugin.link`, `plugin.list`, `plugin.unlink`, `plugin.enable`, `plugin.disable`, `plugin.action.list`, `plugin.action.invoke`, `plugin.log.list`, `plugin.pane.open`, `plugin.pane.focus`, `plugin.pane.close` |
 
+`terminal.unplaced.list` and `terminal.place` act on the server's own machine. Each saved machine's server keeps its own list; reach it with `herdr --machine <label-or-id> terminal unplaced` or the same methods through that machine's API bridge.
+
 `agent.wait` is server-owned and event-driven. It pins the resolved pane occupant so a replacement cannot satisfy the wait. `agent.prompt` accepts an optional `wait` object with `until` and `timeout_ms`; this submits the prompt and starts the wait in one request, avoiding a race between separate calls. If the resolved agent is already `blocked`, `agent.prompt` returns `agent_blocked` without sending input or starting the wait.
 
 `workspace.move_block` atomically moves the ordered `workspace_ids` before `before_workspace_id`; omit the anchor to move the block to the end. The ids must be unique and the anchor cannot be part of the block. The response contains the authoritative ordered workspace list.
@@ -949,7 +951,10 @@ the API methods and optional capabilities it supports. Saved SSH federation requ
 `surface_interest` capability so only the selected machine streams a pane surface and the
 `health_check` capability so a quiet broken connection cannot remain Online indefinitely. A server
 without this lifecycle support stays at Attention until it is explicitly updated. Other missing methods disable
-only those actions and show a client-local notice; they do not disconnect the UI. Rejected
+only those actions and show a client-local notice; they do not disconnect the UI.
+Each server also sends its unassigned terminals as an optional control message on its
+own connection; a client that does not know it ignores it, and a server that does not
+send it simply has no unassigned group in the sidebar. Rejected
 or timed-out actions are also reported without ending the connection. Servers
 from before endpoint generation 1 need one final update.
 

@@ -100,7 +100,7 @@ impl ClientShellState {
         let mobile = self.mobile_layout_active();
         let surface_available = self.snapshot.is_some() && self.pane_surface.is_some();
         let empty_collapsed_groups = HashSet::new();
-        let mut targets = Vec::new();
+        let mut items = Vec::new();
         for endpoint in &self.endpoints {
             if endpoint.status != ClientEndpointStatus::Online {
                 continue;
@@ -129,28 +129,32 @@ impl ClientShellState {
                 render::workspace_entries(snapshot, collapsed_groups)
             };
             for entry in entries {
-                targets.push(WorkspaceNavigationTarget {
+                items.push(NavigationItem::Workspace(WorkspaceNavigationTarget {
                     endpoint_id: endpoint.endpoint_id.clone(),
                     workspace_id: snapshot.workspaces[entry.index].workspace_id.clone(),
                     boot_id: snapshot.boot_id.clone(),
                     generation: endpoint.snapshot_generation,
-                });
+                }));
             }
+            // Each machine's unassigned group follows its last workspace.
+            items.extend(
+                self.navigable_unplaced_for(endpoint)
+                    .into_iter()
+                    .map(NavigationItem::Unplaced),
+            );
         }
-        // The unassigned group follows the last workspace.
-        let unplaced = self.navigable_unplaced_terminals();
-        let total = targets.len() + unplaced.len();
+        let total = items.len();
         if total == 0 {
             return;
         }
-        let current = match &self.navigate_workspace_id {
-            Some(selected) => targets.iter().position(|target| target == selected),
-            None => self.navigate_unplaced.as_ref().and_then(|selected| {
-                unplaced
-                    .iter()
-                    .position(|address| address == selected)
-                    .map(|index| targets.len() + index)
-            }),
+        let current = match (&self.navigate_workspace_id, &self.navigate_unplaced) {
+            (Some(selected), _) => items.iter().position(
+                |item| matches!(item, NavigationItem::Workspace(target) if target == selected),
+            ),
+            (None, Some(selected)) => items.iter().position(
+                |item| matches!(item, NavigationItem::Unplaced(target) if target == selected),
+            ),
+            (None, None) => None,
         };
         let next = match current {
             Some(current) if mobile => {
@@ -160,16 +164,15 @@ impl ClientShellState {
             None if delta < 0 => total - 1,
             None => 0,
         };
-        if let Some(address) = next
-            .checked_sub(targets.len())
-            .and_then(|index| unplaced.get(index))
-        {
-            self.navigate_workspace_id = None;
-            self.navigate_unplaced = Some(address.clone());
-            return;
-        }
+        let target = match items.swap_remove(next) {
+            NavigationItem::Unplaced(target) => {
+                self.navigate_workspace_id = None;
+                self.navigate_unplaced = Some(target);
+                return;
+            }
+            NavigationItem::Workspace(target) => target,
+        };
         self.navigate_unplaced = None;
-        let target = targets.swap_remove(next);
         self.collapsed_endpoints.remove(&target.endpoint_id);
         if self.endpoints.len() == 1 && !mobile {
             self.reveal_workspace(&target.workspace_id);
@@ -182,12 +185,12 @@ impl ClientShellState {
 
     pub(super) fn accept_navigate_workspace(&mut self, outcome: &mut ClientShellInput) {
         if self.navigate_workspace_id.is_none() {
-            if let Some(address) = self
+            if let Some(target) = self
                 .navigate_unplaced
                 .take()
-                .filter(|address| self.navigable_unplaced_terminals().contains(address))
+                .filter(|target| self.navigable_unplaced_terminals().contains(target))
             {
-                self.place_unplaced_terminal(address, outcome);
+                self.place_unplaced_terminal(target, outcome);
                 return;
             }
         }
@@ -227,4 +230,9 @@ impl ClientShellState {
         }
         outcome.repaint = true;
     }
+}
+
+enum NavigationItem {
+    Workspace(WorkspaceNavigationTarget),
+    Unplaced(super::unplaced_sidebar::UnplacedTarget),
 }

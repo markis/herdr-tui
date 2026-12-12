@@ -57,6 +57,10 @@ impl ClientShellState {
         };
         let endpoint_id = hit.endpoint_id.clone();
         let collapse_toggle = super::contains(hit.collapse_toggle, point);
+        if self.explain_unattachable_machine(&endpoint_id) {
+            outcome.repaint = true;
+            return true;
+        }
         if collapse_toggle
             || (endpoint_id == self.active_endpoint_id
                 && (endpoint_id.is_local()
@@ -234,7 +238,7 @@ impl ClientShellState {
         endpoint_id: &ClientEndpointId,
         outcome: &mut ClientShellInput,
     ) {
-        if !self.retry_machine(endpoint_id) {
+        if !self.explain_unattachable_machine(endpoint_id) && !self.retry_machine(endpoint_id) {
             let label = self.endpoint_label(endpoint_id).to_owned();
             self.receive_endpoint_unavailable(format!("{label} is not ready"));
         }

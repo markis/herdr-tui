@@ -58,14 +58,18 @@ herdr machine add workbox --label "Build machine"
 herdr machine rename <profile-id> --label "New name"
 herdr machine disable <profile-id>
 herdr machine enable <profile-id>
-herdr machine remove <profile-id>
+herdr machine remove <profile-id> [--herdr-only]
+herdr machine status [<label-or-id>] [--json]
+herdr machine reconnect <label-or-id>
 ```
+
+With the herdr-core backend, these commands act on herdr-core's machine list, the one herdr-app shows. herdr keeps only its own additions per machine: a stable profile ID, whether it is enabled, and whether herdr has set it up. `machine add` runs `hc machine add` in your terminal, so herdr-core's install prompt works, then sets up herdr there; labels are cleaned to herdr-core's naming rules (`My Box` becomes `my-box`). `machine rename` and `machine remove` change herdr-core's list too; `remove --herdr-only` keeps the machine in herdr-core and marks it "not set up". The local server follows herdr-core's list every 5 seconds, so a machine added in herdr-app appears as "not set up"; `herdr machine reconnect <id>` sets it up and enables it. `machine list` marks such rows `not set up`, and machines herdr-core reaches through `--via` or as network devices `core only`: they are listed, but herdr cannot attach to them or forward commands there. When herdr-core is unavailable, `machine list` shows the last saved list and says so.
 
 In an interactive terminal, `machine add` discovers running sessions and lets you choose when several are running. No running sessions, or no Herdr installation, uses `default`; failed queries against an installed binary require an explicit choice. Add `--remote-session <name>` to skip discovery. Non-interactive commands use `default` unless that flag is supplied. `machine list` accepts optional `--json` for scripts. See [Connecting machines](/docs/connecting-machines/) for the full setup and connection guide.
 
-`machine add` checks the remote installation's capabilities, installs or updates with approval only when needed, and starts the requested session's background server before saving. Compatible release versions do not need to match. Run setup in an interactive terminal when installation or restart approval is required; failed or cancelled setup does not save a profile. Replacing a running server requires explicit approval with a default answer of No, and stops its pane processes.
+`machine add` checks the remote installation's capabilities, installs or updates with approval only when needed, and starts the requested session's background server before saving. herdr-tui installs itself at `~/.local/share/herdr-tui/bin/herdr` and never uses, stops or replaces another `herdr` on the machine. The remote server starts on herdr-core with the layout shared, so herdr-app sees that machine's spaces. Run setup in an interactive terminal when installation or restart approval is required. With herdr-core, a failed herdr setup leaves the machine in herdr-core and saves it "not set up"; without it, failed or cancelled setup does not save a profile. A remote server on herdr-core is restarted for an update with `herdr server detach`, so its programs keep running; replacing any other server requires explicit approval with a default answer of No, and stops its pane processes.
 
-Changes apply automatically to open local Herdr clients, normally within a second. Added or enabled machines connect in the background; renaming does not reconnect. Removing or disabling disconnects only that machine and leaves its remote sessions running. Removing the machine you are viewing returns to Local, or shows Local as unavailable until it reconnects. Each profile stores an opaque ID, label, SSH target, explicit remote session, and enabled state in client state. Herdr does not store passwords, private keys, or other SSH credentials.
+Changes apply automatically to open local Herdr clients, normally within a second. Added or enabled machines connect in the background; renaming does not reconnect. Removing or disabling disconnects only that machine and leaves its remote sessions running. Removing the machine you are viewing returns to Local, or shows Local as unavailable until it reconnects. Each profile stores an opaque ID, label, SSH target, explicit remote session, and enabled state in client state; with herdr-core it also records the linked herdr-core machine, its last line state and whether herdr has set it up. Herdr does not store passwords, private keys, or other SSH credentials.
 
 Use `herdr machine status [<label-or-id>] [--json]` for fresh, noninteractive SSH and remote Herdr checks. `reachable` describes this check, not a TUI's current connection. Use `herdr machine reconnect <label-or-id>` in a terminal for SSH authentication and verification; it does not install or update Herdr. Open clients retry failed connections within 30 seconds. Clicking `! auth` or `! error` retries the connection; a failed attempt shows the latest error and CLI guidance; collapsed sidebars show `!`. See [Recovering SSH authentication](/docs/connecting-machines/#recovering-ssh-authentication) for platform limits. For remote setup, use `herdr --remote workbox`, adding `--session <name>` only for a named session.
 
@@ -80,7 +84,7 @@ herdr --machine "Build machine" worktree create --cwd /srv/project --branch revi
 
 The selector must match an enabled saved profile ID or a unique, case-sensitive label, not an arbitrary SSH hostname. The saved remote session is used; combining `--machine` with `--session` or `--remote` is an error. Without the prefix, commands retain their existing local session/socket behavior.
 
-Supported commands are `workspace`, `worktree`, `tab`, `pane`, `notification`, `agent` (except `attach` and local `explain --file`), `api snapshot`, `status server`, and API-backed plugin commands (`link`, `unlink`, `enable`, `disable`, `list`, `action`, `log`, `pane`). Server commands support `stop`, `reload-config`, `agent-manifests`, and `reload-agent-manifests`. Local installation/configuration commands, plugin installation, session management, and interactive terminal attachment are not forwarded.
+Supported commands are `workspace`, `worktree`, `tab`, `pane`, `notification`, `agent` (except `attach` and local `explain --file`), `api snapshot`, `status server`, `terminal unplaced` and `terminal place`, and API-backed plugin commands (`link`, `unlink`, `enable`, `disable`, `list`, `action`, `log`, `pane`). Server commands support `stop`, `detach`, `reload-config`, `agent-manifests`, and `reload-agent-manifests`. A `core only` machine is refused by name with the reason. Local installation/configuration commands, plugin installation, session management, and interactive terminal attachment are not forwarded.
 
 Requests and responses travel through the JSON API over non-interactive SSH; API payloads are not interpolated into the SSH shell command. No open TUI is required, and the bridge never installs, starts, or restarts a server. Update the local CLI and remote Herdr installation to support machine forwarding, and keep the running remote server's API protocol compatible. Authentication, unavailable machines, and incompatible versions fail without falling back to Local. Requests are not automatically retried after connection failure.
 
@@ -418,15 +422,19 @@ or by an agent through hc, terminals herdr-app parked, and terminals an earlier
 herdr left unclaimed. Each line is the core address, the terminal's name or
 program, its folder, and the state its program reports to herdr-core. Terminals
 on other machines, terminals of other herdr sessions, and finished terminals are
-left out. A terminal labelled for a herdr-app space is listed only after it stays
+left out. To see or place a saved machine's own terminals, prefix the command:
+`herdr --machine <label-or-id> terminal unplaced`. A terminal labelled for a herdr-app space is listed only after it stays
 unplaced for 3 seconds, because herdr-app adopts those itself.
 
 `terminal place` adds one as a split of a pane, to the right unless `--down`
 (default target: the focused pane of `--tab`, else of the active tab). Its
 program keeps running as it is; nothing is restarted. Once placed, it is a
 shared pane like any other: closing it ends its program. The sidebar shows the
-same terminals in an "unassigned" group under the spaces; click one, or select
-it with the navigation keys and press Enter, to place it beside the focused pane.
+same terminals in an "unassigned" group under the spaces, and with several
+machines, one group under each machine's spaces. Click one, or select it with
+the navigation keys and press Enter, to place it beside that machine's focused
+pane; an entry on another machine switches to that machine first. The collapsed
+and mobile sidebars leave the group out.
 Both commands need the core backend with `share_layout`; otherwise the list is
 empty and placing is refused with `layout_not_shared`.
 

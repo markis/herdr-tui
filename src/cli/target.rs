@@ -37,10 +37,14 @@ pub(super) fn maybe_run(args: &[String]) -> Option<io::Result<super::CommandOutc
         if super::spec::print_requested_help(&args)? {
             return Ok(super::CommandOutcome::Handled(0));
         }
-        let profiles = EndpointCatalog::load_profiles().map_err(io::Error::other)?;
-        let profile = match resolve_machine(&profiles, &selector) {
+        let catalog = EndpointCatalog::load_listing().map_err(io::Error::other)?;
+        let profile = match resolve_machine(&catalog.ssh, &selector) {
             Ok(profile) => profile.clone(),
-            Err(error) => return usage_error(error),
+            Err(error) => {
+                return usage_error(
+                    core_only_refusal(&catalog.core_only, &selector).unwrap_or(error),
+                )
+            }
         };
         let _scope = TARGET.with(|target| {
             TargetScope(target.replace(Some(MachineTarget {
@@ -288,6 +292,22 @@ pub(super) fn resolve_machine<'a>(
     Ok(profile)
 }
 
+/// Why `--machine` cannot reach a machine herdr-core lists but herdr's SSH bridge cannot.
+fn core_only_refusal(
+    machines: &[crate::client::endpoint::CoreOnlyMachine],
+    selector: &str,
+) -> Option<String> {
+    machines
+        .iter()
+        .find(|machine| machine.name == selector)
+        .map(|machine| {
+            format!(
+                "machine '{selector}' is listed by herdr-core, but herdr cannot attach to it: {}",
+                machine.reach.reason()
+            )
+        })
+}
+
 fn validate_machine_command(args: &[String]) -> Result<(), String> {
     let command = args.get(1).map(String::as_str).unwrap_or_default();
     let subcommand = args.get(2).map(String::as_str).unwrap_or_default();
@@ -302,6 +322,7 @@ fn validate_machine_command(args: &[String]) -> Result<(), String> {
         }
         "api" => subcommand == "snapshot",
         "status" => subcommand == "server",
+        "terminal" => matches!(subcommand, "unplaced" | "place"),
         "plugin" => matches!(
             subcommand,
             "link" | "unlink" | "enable" | "disable" | "list" | "action" | "log" | "logs" | "pane"
@@ -467,6 +488,8 @@ mod tests {
             &["api", "snapshot"],
             &["server", "stop"],
             &["server", "detach"],
+            &["terminal", "unplaced", "--json"],
+            &["terminal", "place", "t3", "--focus"],
         ] {
             let mut input = args(&["herdr"]);
             input.extend(args(command));

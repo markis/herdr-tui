@@ -98,6 +98,12 @@ impl ClientShellState {
             });
         }
 
+        next.extend(
+            self.endpoints
+                .iter()
+                .filter(|endpoint| endpoint.core_machine.core_only.is_some())
+                .cloned(),
+        );
         if !next
             .iter()
             .any(|endpoint| endpoint.endpoint_id == self.active_endpoint_id)
@@ -109,6 +115,38 @@ impl ClientShellState {
                 .any(|endpoint| &endpoint.endpoint_id == endpoint_id)
         });
         self.endpoints = next;
+    }
+
+    /// Lists core machines herdr cannot attach to after the saved machines, never connected.
+    pub(crate) fn set_core_only_machines(
+        &mut self,
+        machines: &[crate::client::endpoint::CoreOnlyMachine],
+    ) {
+        self.endpoints
+            .retain(|endpoint| endpoint.core_machine.core_only.is_none());
+        for machine in machines {
+            let endpoint_id = ClientEndpointId::Ssh(machine.id.clone());
+            if self
+                .endpoints
+                .iter()
+                .any(|endpoint| endpoint.endpoint_id == endpoint_id)
+            {
+                continue;
+            }
+            self.endpoints.push(ClientShellEndpoint {
+                endpoint_id,
+                label: machine.name.clone(),
+                status: ClientEndpointStatus::Disabled,
+                core_machine: super::machine_diagnostics::CoreMachineFacts::of_core_only(machine),
+                ..local_endpoint()
+            });
+        }
+        let endpoints = &self.endpoints;
+        self.collapsed_endpoints.retain(|endpoint_id| {
+            endpoints
+                .iter()
+                .any(|endpoint| &endpoint.endpoint_id == endpoint_id)
+        });
     }
 
     pub(crate) fn select_unavailable_local(&mut self) {
@@ -140,6 +178,7 @@ impl ClientShellState {
             endpoint.agent_view_projection = None;
             endpoint.pending_agent_view_projection = None;
             endpoint.agent_view_projection_supported = false;
+            endpoint.unplaced_terminals = None;
         }
     }
 

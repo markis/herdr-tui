@@ -7,8 +7,21 @@ pub(super) fn watch_profiles(
     // One bounded read per second per client, independent of rendering and pane count.
     std::thread::spawn(move || {
         let mut previous = None;
+        let mut previous_core_only = Vec::new();
         while !should_quit.load(Ordering::Acquire) {
-            let current = endpoint::EndpointCatalog::load_profiles();
+            let (current, core_only) = match endpoint::EndpointCatalog::load_listing() {
+                Ok(catalog) => (Ok(catalog.ssh), catalog.core_only),
+                Err(error) => (Err(error), previous_core_only.clone()),
+            };
+            if core_only != previous_core_only {
+                previous_core_only = core_only.clone();
+                if event_tx
+                    .blocking_send(ClientLoopEvent::CoreOnlyMachines(core_only))
+                    .is_err()
+                {
+                    break;
+                }
+            }
             if previous.as_ref() != Some(&current) {
                 previous = Some(current.clone());
                 if event_tx
