@@ -20,6 +20,9 @@ test_core_pids() {
     socket="$(ps -o command= -p "$pid" 2>/dev/null | sed -n 's/.*--socket \([^ ]*\).*/\1/p')"
     if [ -n "$socket" ] && [ -d "$(dirname "$(dirname "$socket")")/hc-state" ]; then
       echo "$pid"
+    elif [[ "$socket" == */herdr-core/t.holder.* ]]; then
+      # Session "t" exists only for isolated test servers; its directory may already be gone.
+      echo "$pid"
     elif lsof -p "$pid" 2>/dev/null | grep -q '/hc-state/'; then
       echo "$pid"
     fi
