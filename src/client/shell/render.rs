@@ -248,7 +248,7 @@ pub(super) struct ShellRenderState<'a> {
     pub(super) reveal_navigation_workspace: &'a mut bool,
     pub(super) dragged_workspace_id: Option<&'a str>,
     pub(super) workspace_drop_indicator_row: Option<u16>,
-    pub(super) selected_unplaced: Option<&'a str>,
+    pub(super) selected_unplaced: Option<&'a super::unplaced_sidebar::UnplacedTarget>,
 }
 
 pub(super) fn render_shell(

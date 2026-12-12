@@ -236,7 +236,7 @@ impl ClientShellState {
                 workspace_drop_indicator_row,
                 selected_unplaced: (self.mode == ClientShellMode::Navigate
                     && self.navigate_workspace_id.is_none())
-                .then_some(self.navigate_unplaced.as_deref())
+                .then_some(self.navigate_unplaced.as_ref())
                 .flatten(),
             },
         );

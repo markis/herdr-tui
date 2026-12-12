@@ -586,7 +586,13 @@ fn mobile_items(
         items.push(MobileItem::section("machines", palette));
         for endpoint in endpoints {
             let background = palette.panel_bg;
-            let (symbol, state, color) = endpoint_status_presentation(endpoint.status, palette);
+            let (symbol, state, color) = match super::machine_diagnostics::core_machine_signal(
+                &endpoint.core_machine,
+                endpoint.status,
+            ) {
+                Some(signal) => (signal.glyph(), signal.words(), signal.color(palette)),
+                None => endpoint_status_presentation(endpoint.status, palette),
+            };
             items.push(MobileItem {
                 lines: vec![
                     Line::from(vec![

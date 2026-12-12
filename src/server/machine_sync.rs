@@ -113,7 +113,11 @@ pub(crate) fn sync_once(core: &impl MachineCore, path: &Path) -> Result<SyncOutc
         failures.get(&request.profile).cloned().map(Err)
     });
     let removed = next.apply_core_list(&machines);
-    if next.ssh.is_empty() && catalog.ssh.is_empty() {
+    if next.ssh.is_empty()
+        && catalog.ssh.is_empty()
+        && next.core_only.is_empty()
+        && catalog.core_only.is_empty()
+    {
         return Ok(SyncOutcome::Unchanged);
     }
     next.core_id = Some(core_id);
@@ -191,6 +195,7 @@ pub(crate) fn add_to_core(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::endpoint::CoreOnlyReach;
     use std::cell::RefCell;
 
     struct FakeCore {
@@ -292,7 +297,7 @@ mod tests {
     }
 
     #[test]
-    fn machines_the_bridge_cannot_reach_and_hidden_ones_get_no_profile() {
+    fn machines_the_bridge_cannot_reach_are_listed_core_only_and_hidden_ones_left_out() {
         let path = catalog_file("core-only");
         let mut via = machine("m1", "wsl", "wsl.exe -d Ubuntu -e sh -c");
         via.via = true;
@@ -300,9 +305,31 @@ mod tests {
         network.network = true;
         let mut sandbox = machine("m3", "sandbox", "sandbox");
         sandbox.temporary = true;
-        let core = FakeCore::new(vec![via, network, sandbox]);
+        let core = FakeCore::new(vec![via.clone(), network, sandbox]);
+        assert_eq!(sync_once(&core, &path).unwrap(), SyncOutcome::Written);
+        let catalog = EndpointCatalog::load_from_path(&path).unwrap();
+        assert!(catalog.ssh.is_empty(), "no SSH profile for them");
+        let listed = catalog
+            .core_only
+            .iter()
+            .map(|machine| (machine.name.as_str(), machine.reach))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            listed,
+            [
+                ("wsl", CoreOnlyReach::Via),
+                ("phone", CoreOnlyReach::Network)
+            ],
+            "listed, hidden sandbox left out"
+        );
+        let wsl_id = catalog.core_only[0].id.clone();
         assert_eq!(sync_once(&core, &path).unwrap(), SyncOutcome::Unchanged);
-        assert!(!path.exists(), "nothing to save writes no file");
+
+        *core.machines.borrow_mut() = vec![via];
+        assert_eq!(sync_once(&core, &path).unwrap(), SyncOutcome::Written);
+        let catalog = EndpointCatalog::load_from_path(&path).unwrap();
+        assert_eq!(catalog.core_only.len(), 1);
+        assert_eq!(catalog.core_only[0].id, wsl_id, "a row keeps its id");
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

@@ -374,6 +374,7 @@ pub(crate) fn render_sidebar(
     super::super::unplaced_sidebar::render_group(
         buffer,
         Rect::new(body.x, body.bottom(), body.width, unplaced_height),
+        state.active_endpoint_id,
         unplaced,
         state.selected_unplaced,
         config,

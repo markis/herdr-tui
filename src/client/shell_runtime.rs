@@ -446,7 +446,10 @@ pub(super) fn complete_endpoint_activation(
             }
             next
         }
-        endpoint::ActivationCompletion::Activated => None,
+        endpoint::ActivationCompletion::Activated => {
+            enqueue_deferred_unplaced_place(state, endpoints, endpoint_commands);
+            None
+        }
         endpoint::ActivationCompletion::AwaitingPresentationSync { .. }
         | endpoint::ActivationCompletion::AwaitingPresentationEffects => unreachable!(),
     };
@@ -480,6 +483,35 @@ pub(super) fn complete_endpoint_activation(
         }));
     }
     Ok(None)
+}
+
+/// Queues the unassigned-terminal placement that waited for this activation.
+fn enqueue_deferred_unplaced_place(
+    state: &mut ClientState,
+    endpoints: &endpoint::EndpointRegistry,
+    endpoint_commands: &mut endpoint_commands::EndpointCommands,
+) {
+    let Some(shell) = state.shell.as_mut() else {
+        return;
+    };
+    for action in shell.take_deferred_unplaced_place() {
+        let shell::ClientShellAction::Endpoint {
+            endpoint_id,
+            boot_id,
+            request,
+        } = action
+        else {
+            continue;
+        };
+        match endpoints.connection(&endpoint_id) {
+            Some(connection) => {
+                endpoint_commands.enqueue(endpoint_id, connection.generation, boot_id, request)
+            }
+            None => {
+                shell.cancel_endpoint_request(&request.id);
+            }
+        }
+    }
 }
 
 pub(super) fn present_endpoint_connection_failure(

@@ -94,8 +94,8 @@ pub(super) struct ShellHitMap {
     pub(super) popup: Option<PaneHit>,
     pub(super) pane_splits: Vec<PaneSplitHit>,
     pub(super) agents: Vec<(Rect, String)>,
-    /// Rows of the "unassigned" group, by core address.
-    pub(super) unplaced: Vec<(Rect, String)>,
+    /// Rows of the "unassigned" groups, by machine and core address.
+    pub(super) unplaced: Vec<(Rect, super::unplaced_sidebar::UnplacedTarget)>,
     pub(super) endpoint_agents: Vec<(Rect, ClientEndpointId, String)>,
     pub(super) agent_body: Rect,
     pub(super) agent_scrollbar: Rect,
@@ -905,7 +905,9 @@ pub(crate) struct ClientShellState {
     pub(super) mode: ClientShellMode,
     pub(super) navigate_workspace_id: Option<WorkspaceNavigationTarget>,
     /// The unassigned terminal navigation selects when `navigate_workspace_id` is None.
-    pub(super) navigate_unplaced: Option<String>,
+    pub(super) navigate_unplaced: Option<super::unplaced_sidebar::UnplacedTarget>,
+    /// A placement on another machine, sent once that machine's activation completes.
+    pub(super) deferred_unplaced_place: Option<super::unplaced_sidebar::UnplacedTarget>,
     pub(super) pending_workspace_highlight: Option<PendingWorkspaceHighlight>,
     pub(super) reveal_navigation_workspace: bool,
     pub(super) overlay: Option<ClientShellOverlay>,
@@ -1081,6 +1083,7 @@ impl ClientShellState {
             mode: ClientShellMode::Terminal,
             navigate_workspace_id: None,
             navigate_unplaced: None,
+            deferred_unplaced_place: None,
             pending_workspace_highlight: None,
             reveal_navigation_workspace: false,
             overlay,

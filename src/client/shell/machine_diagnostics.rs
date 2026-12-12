@@ -10,6 +10,8 @@ pub(crate) struct CoreMachineFacts {
     pub(crate) state: Option<CoreMachineState>,
     pub(crate) why: Option<String>,
     pub(crate) needs_setup: bool,
+    /// Listed by core, but herdr's SSH bridge cannot reach it.
+    pub(crate) core_only: Option<crate::client::endpoint::CoreOnlyReach>,
 }
 
 impl CoreMachineFacts {
@@ -22,7 +24,23 @@ impl CoreMachineFacts {
                 .clone()
                 .or_else(|| profile.setup_error.clone()),
             needs_setup: profile.needs_setup,
+            core_only: None,
         }
+    }
+
+    pub(crate) fn of_core_only(machine: &crate::client::endpoint::CoreOnlyMachine) -> Self {
+        Self {
+            name: Some(machine.name.clone()),
+            state: machine.core_machine_state(),
+            why: machine.core_why.clone(),
+            needs_setup: false,
+            core_only: Some(machine.reach),
+        }
+    }
+
+    /// Whether herdr refuses every action on the machine until something outside the TUI changes.
+    pub(crate) fn unattachable(&self) -> bool {
+        self.core_only.is_some() || self.needs_setup
     }
 }
 
@@ -34,11 +52,38 @@ pub(super) struct CoreMachineSignal {
     pub(super) attention: bool,
 }
 
+impl CoreMachineSignal {
+    /// The one-cell badge of the collapsed sidebar.
+    pub(super) fn glyph(self) -> &'static str {
+        if self.attention {
+            "!"
+        } else {
+            "·"
+        }
+    }
+
+    /// The words without the glyph, for rows that draw the glyph apart.
+    pub(super) fn words(self) -> &'static str {
+        self.text.get(2..).unwrap_or(self.text)
+    }
+
+    pub(super) fn color(self, palette: &Palette) -> ratatui::style::Color {
+        if self.attention {
+            palette.red
+        } else {
+            palette.overlay0
+        }
+    }
+}
+
 pub(super) fn core_machine_signal(
     facts: &CoreMachineFacts,
     status: ClientEndpointStatus,
 ) -> Option<CoreMachineSignal> {
     let signal = |text, attention| Some(CoreMachineSignal { text, attention });
+    if facts.core_only.is_some() {
+        return signal("· core only", false);
+    }
     if facts.needs_setup {
         return signal("· not set up", false);
     }
@@ -64,6 +109,12 @@ fn diagnostic_command(
     herdr_error: Option<&str>,
     facts: &CoreMachineFacts,
 ) -> String {
+    if facts.core_only.is_some() {
+        return "herdr machine list".into();
+    }
+    if facts.needs_setup {
+        return format!("herdr machine reconnect {profile_id}");
+    }
     let needs_login = match herdr_error {
         Some(error) => crate::remote::ssh_error_requires_authentication(error),
         None => facts.state == Some(CoreMachineState::NeedsLogin) || facts.needs_setup,
@@ -77,6 +128,12 @@ fn diagnostic_command(
 
 /// Body text for a machine whose only problem is the one core reports.
 fn core_diagnostic(facts: &CoreMachineFacts) -> Option<String> {
+    if let Some(reach) = facts.core_only {
+        return Some(format!(
+            "herdr cannot attach to this machine: {}. herdr-app and hc can still use it.",
+            reach.reason()
+        ));
+    }
     if facts.needs_setup {
         return Some(match &facts.why {
             Some(why) => format!("herdr is not set up on this machine: {why}"),
@@ -265,6 +322,38 @@ impl ClientShellState {
         true
     }
 
+    /// Refuses an action on a machine herdr cannot attach to, saying why and what fixes it.
+    /// False when the machine is not one of those.
+    pub(super) fn explain_unattachable_machine(&mut self, id: &ClientEndpointId) -> bool {
+        let ClientEndpointId::Ssh(profile_id) = id else {
+            return false;
+        };
+        let Some(facts) = self
+            .endpoints
+            .iter()
+            .find(|endpoint| &endpoint.endpoint_id == id)
+            .map(|endpoint| endpoint.core_machine.clone())
+            .filter(CoreMachineFacts::unattachable)
+        else {
+            return false;
+        };
+        let Some(body) = core_diagnostic(&facts) else {
+            return false;
+        };
+        let command = diagnostic_command(profile_id, None, &facts);
+        self.visible_endpoint_notice = Some(ClientVisibleEndpointNotice {
+            key: ClientEndpointNoticeKey {
+                boot_id: "machine".into(),
+                kind: ClientEndpointNoticeKind::Unavailable,
+                code: machine_diagnostic_code(profile_id),
+            },
+            title: format!("{}: {command}", self.endpoint_label(id)),
+            body,
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(15),
+        });
+        true
+    }
+
     fn show_machine_diagnostic(&mut self, id: &ClientEndpointId) {
         let ClientEndpointId::Ssh(profile_id) = id else {
             return;
@@ -312,6 +401,7 @@ mod core_state_tests {
             state,
             why: Some("ssh said no".into()),
             needs_setup,
+            core_only: None,
         }
     }
 

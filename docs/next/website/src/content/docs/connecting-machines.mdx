@@ -7,6 +7,8 @@ Keep your local work and remote agents in one Herdr window. Save an SSH machine 
 
 Each machine keeps its own Herdr server, sessions, and running processes. A lost connection to one machine does not disconnect the others.
 
+With the herdr-core backend, the machine list follows herdr-core: the machines herdr-app shows are the machines Herdr shows, and Herdr adds only its own state for each (whether it is enabled and set up). See [Machines from herdr-core](#machines-from-herdr-core).
+
 Herdr requests SSH compression to reduce screen-update traffic on limited connections. This works with older compatible Herdr servers and does not change how typing or other input is delivered. Herdr's `-C` option overrides `Compression no` in your SSH config. If SSH reuses an existing connection through an external ControlMaster, that connection keeps its original compression setting.
 
 ### Recovering SSH authentication
@@ -51,7 +53,11 @@ Without `--label`, this machine shows as `workbox/agents`. If the default name i
 
 On Windows servers, setup also checks executables used by Herdr processes owned by the SSH user. It validates their capabilities before reuse, so a compatible running build can be used even when SSH's `PATH` points to an older installation.
 
-Herdr checks both the installed binary and the running server. It starts the requested background server before saving the profile. Compatible client and server versions do not have to match. Missing or incompatible installations go through an approval-based setup. When the running server needs replacement, setup asks before stopping it and its pane processes, then starts the compatible server. The default answer is No. If installation and replacement are both needed, one confirmation covers them. `machine add` does not use experimental live handoff. Cancelling or failing setup leaves the profile unsaved.
+With herdr-core, `machine add` first runs `hc machine add` in your terminal, so herdr-core's own install prompt appears, then sets up Herdr there. The label is cleaned to herdr-core's naming rules, so `My Box` becomes `my-box`. If the Herdr setup fails, the machine stays in herdr-core and is saved as "not set up" with the error; fix the cause and run `herdr machine reconnect <id>`.
+
+herdr-tui installs itself on the remote at `~/.local/share/herdr-tui/bin/herdr`. Another `herdr` on that machine is never used, stopped, replaced or started; if one already runs the session you asked for, choose another session name. The remote server starts on herdr-core with the layout shared, in the herdr-core session herdr-app reads.
+
+Herdr checks both the installed binary and the running server. It starts the requested background server before saving the profile. Compatible client and server versions do not have to match. Missing or incompatible installations go through an approval-based setup. When the remote build is from another herdr-tui commit, setup asks before installing this build; a server on herdr-core is then restarted with `herdr server detach`, so its programs keep running. Any other server that needs replacement is stopped only after you confirm, which ends its pane processes. The default answer is No. If installation and replacement are both needed, one confirmation covers them. `machine add` does not use experimental live handoff. Cancelling or failing setup leaves the profile unsaved.
 
 Run `herdr` to open the UI. If a local client is already open, added and enabled machines normally appear within a second and connect in the background without changing your selection. An in-progress machine switch finishes before profile changes are applied. The remote server keeps running after setup exits.
 
@@ -62,6 +68,8 @@ Choose a machine or one of its workspaces in the sidebar. The selected machine r
 Click the arrow beside any machine to collapse or expand its workspace list without switching away from your current workspace. This also works while that machine is reconnecting.
 
 For keyboard navigation, press `prefix+w`, then use the workspace navigation keys (Up/Down by default) to highlight workspaces across connected machines in sidebar order. Enter activates the highlighted workspace; Esc or the prefix key cancels without switching. Compact and expanded sidebars reveal the highlighted row, including under a collapsed machine. On desktop, navigation wraps at the ends; the mobile switcher stops at the first or last workspace. Disconnected machines are skipped.
+
+Under each machine's workspaces, an "unassigned" group lists that machine's live terminals that no pane shows, such as ones started with `hc run` or parked by herdr-app. Click one, or highlight it with the navigation keys and press Enter, to place it beside the focused pane on that machine; an entry on another machine switches to that machine first. Each group shows up to five entries, then a count. The group is hidden while the machine is collapsed or offline, and in the collapsed and mobile sidebars. From a shell, `herdr --machine <label-or-id> terminal unplaced` and `terminal place` do the same; see [Unplaced terminals](/docs/cli-reference/#unplaced-terminals).
 
 When highlighting a workspace on another machine, press Enter before using other keyboard actions. This prevents pane, tab, workspace, or custom-command shortcuts from acting on the current machine by mistake. Clicking cancels a remote desktop keyboard preview. Expanded sidebars respect each machine's collapsed worktree groups.
 
@@ -83,9 +91,24 @@ herdr machine remove <profile-id>
 
 For scripts, add `--json` to `machine list`.
 
-Renaming changes the displayed label without reconnecting. Disabling keeps the profile for later; removing forgets it. Both disconnect only that machine from the client and leave its remote sessions and agents running, even if the host is unreachable.
+Renaming changes the displayed label without reconnecting; with herdr-core it renames the machine there too. Disabling keeps the profile for later; removing forgets it and, with herdr-core, removes the machine from herdr-core's list. Add `--herdr-only` to keep it in herdr-core, where it then shows as "not set up". Both disconnect only that machine from the client and leave its remote sessions and agents running, even if the host is unreachable.
 
 Removing or disabling the machine you are viewing returns you to Local. If Local is unavailable, Herdr shows that and retries its connection instead of selecting a different remote machine. With enabled saved machines, the client can remain usable even if Local fails or restarts.
+
+## Machines from herdr-core
+
+With the herdr-core backend, the local Herdr server reads herdr-core's machine list every 5 seconds and the sidebar follows it. Each machine row shows the Herdr connection state, or herdr-core's state when that says more:
+
+| Badge | Meaning | What to do |
+| --- | --- | --- |
+| `· not set up` | herdr-core knows the machine, for example because it was added in herdr-app, but Herdr has not been set up there. herdr-core may report it connected. | Click the row for the command, then run `herdr machine reconnect <id>` in a terminal. It sets up Herdr and enables the machine. |
+| `· core only` | herdr-core reaches the machine through a `--via` command or as a network device. Herdr's SSH bridge cannot reach it, so it is listed but not attachable. | Use it from herdr-app or `hc`. |
+| `! auth` | herdr-core's line needs a login. | `herdr machine reconnect <id>` |
+| `! update` | herdr-core on the machine needs an update. | `hc machine update <name>` |
+| `! blocked` | herdr-core refuses the machine. | `herdr machine status <id>` |
+| `! unreachable` | herdr-core cannot reach it and Herdr's own connection is down. | `herdr machine status <id>` |
+
+The collapsed sidebar shows `·` or `!`, and the mobile switcher shows the words under the machine name. Clicking a `not set up` or `core only` row, choosing it in the navigator or mobile switcher, or naming it with `--machine` is refused with a notice that says why and which command helps; nothing is attempted in the background. Hidden herdr-core sandboxes (`temporary` machines) are not listed.
 
 ## Connection problems
 
@@ -119,7 +142,7 @@ Workspace, tab, pane IDs, and agent names are scoped to one server. Two machines
 
 ## Updates and saved data
 
-Saved profiles contain only an opaque ID, label, SSH target, explicit remote session, and enabled state. Herdr does not store passwords, private keys, agent tickets, or SSH control sockets in the catalog. Authentication stays with OpenSSH.
+Saved profiles contain an opaque ID, label, SSH target, explicit remote session, and enabled state; with herdr-core they also record the linked herdr-core machine, its last state and whether Herdr is set up there, plus the names of `core only` machines. Herdr does not store passwords, private keys, agent tickets, or SSH control sockets in the catalog. Authentication stays with OpenSSH.
 
 Herdr separately remembers each machine's remote OS and resolved executable path so repeated `--machine` commands can skip discovery. Existing profiles learn missing information on first use. This cache is optional: missing, invalid, or unwritable cache files do not prevent commands from working. Commands still check live server compatibility. If a cached executable is missing or no longer supports API forwarding, Herdr rediscovers it during the initial read-only check; it never automatically repeats a command that may already have changed remote state.
 

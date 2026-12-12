@@ -1,5 +1,6 @@
-//! The "unassigned" group at the foot of the spaces panel: the server's live terminals that no
-//! pane shows. Shown only in the expanded single-server sidebar; activating one places it.
+//! The "unassigned" group: a server's live terminals that no pane shows. The single-server
+//! sidebar shows it at the foot of the spaces panel, the multi-machine sidebar under each
+//! machine's spaces; activating an entry places it on that machine.
 
 use super::render::{put_segment, put_text};
 use super::*;
@@ -7,6 +8,27 @@ use crate::protocol::endpoint::{EndpointUnplacedTerminal, EndpointUnplacedTermin
 
 /// Rows the group never takes from the spaces list beyond: half of it.
 const MAX_SHARE_DIVISOR: u16 = 2;
+/// Entries one machine's group shows in the multi-machine sidebar before `+N more`.
+pub(super) const MAX_MACHINE_ENTRIES: usize = 5;
+
+/// One unassigned terminal on one machine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UnplacedTarget {
+    pub(crate) endpoint_id: ClientEndpointId,
+    pub(crate) address: String,
+}
+
+/// An endpoint's unplaced terminals that belong to `snapshot`'s server boot.
+pub(super) fn endpoint_entries<'a>(
+    endpoint: &'a ClientShellEndpoint,
+    snapshot: &ClientShellSnapshot,
+) -> &'a [EndpointUnplacedTerminal] {
+    endpoint
+        .unplaced_terminals
+        .as_ref()
+        .filter(|projection| projection.boot_id == snapshot.boot_id)
+        .map_or(&[], |projection| projection.terminals.as_slice())
+}
 
 /// The unplaced terminals to show for the active endpoint's current snapshot.
 pub(super) fn entries<'a>(
@@ -17,9 +39,28 @@ pub(super) fn entries<'a>(
     endpoints
         .iter()
         .find(|endpoint| &endpoint.endpoint_id == active_endpoint_id)
-        .and_then(|endpoint| endpoint.unplaced_terminals.as_ref())
-        .filter(|projection| projection.boot_id == snapshot.boot_id)
-        .map_or(&[], |projection| projection.terminals.as_slice())
+        .map_or(&[], |endpoint| endpoint_entries(endpoint, snapshot))
+}
+
+/// What one machine's section in the multi-machine sidebar shows: its entries while it is
+/// online and expanded, at most `MAX_MACHINE_ENTRIES` of them, then how many are left out.
+pub(super) fn machine_entries(
+    endpoint: &ClientShellEndpoint,
+    collapsed: bool,
+) -> (&[EndpointUnplacedTerminal], usize) {
+    if collapsed || endpoint.status != ClientEndpointStatus::Online {
+        return (&[], 0);
+    }
+    let Some(snapshot) = endpoint.snapshot.as_deref() else {
+        return (&[], 0);
+    };
+    let terminals = endpoint_entries(endpoint, snapshot);
+    if terminals.len() > MAX_MACHINE_ENTRIES {
+        let shown = MAX_MACHINE_ENTRIES - 1;
+        (&terminals[..shown], terminals.len() - shown)
+    } else {
+        (terminals, 0)
+    }
 }
 
 /// Rows the group takes at the bottom of a spaces body `body_height` tall: a gap, the header,
@@ -80,113 +121,185 @@ pub(super) fn row_text(
     (label, folder)
 }
 
+pub(super) fn render_header(buffer: &mut Buffer, rect: Rect, config: &ClientShellConfig) {
+    put_text(
+        buffer,
+        rect.x,
+        rect.y,
+        rect.width,
+        " unassigned",
+        Style::default()
+            .fg(config.palette.overlay0)
+            .add_modifier(Modifier::BOLD),
+    );
+}
+
+pub(super) fn render_more(
+    buffer: &mut Buffer,
+    rect: Rect,
+    count: usize,
+    config: &ClientShellConfig,
+) {
+    put_text(
+        buffer,
+        rect.x.saturating_add(3),
+        rect.y,
+        rect.width.saturating_sub(3),
+        &format!("+{count} more"),
+        Style::default().fg(config.palette.overlay0),
+    );
+}
+
+/// One entry row: status icon, label, folder. Records the hit that places it.
+pub(super) fn render_entry(
+    buffer: &mut Buffer,
+    rect: Rect,
+    endpoint_id: &ClientEndpointId,
+    terminal: &EndpointUnplacedTerminal,
+    selected: Option<&UnplacedTarget>,
+    config: &ClientShellConfig,
+    hits: &mut ShellHitMap,
+) {
+    let palette = &config.palette;
+    let target = UnplacedTarget {
+        endpoint_id: endpoint_id.clone(),
+        address: terminal.address.clone(),
+    };
+    if selected == Some(&target) {
+        buffer.set_style(rect, Style::default().bg(palette.selection_bg));
+    }
+    let status = status(terminal);
+    put_text(
+        buffer,
+        rect.x.saturating_add(1),
+        rect.y,
+        rect.width.saturating_sub(1),
+        status_icon(status, config.status_indicators),
+        Style::default().fg(status_color(status, palette)),
+    );
+    let text_x = rect.x.saturating_add(3);
+    let text_width = usize::from(rect.width.saturating_sub(3));
+    let home = std::env::var("HOME").ok();
+    let (label, folder) = row_text(terminal, home.as_deref(), text_width);
+    let label_style = if terminal.lost {
+        Style::default().fg(palette.overlay0)
+    } else {
+        Style::default().fg(palette.text)
+    };
+    let next = put_segment(buffer, text_x, rect.y, rect.right(), &label, label_style);
+    if let Some(folder) = folder {
+        put_segment(
+            buffer,
+            next.saturating_add(2),
+            rect.y,
+            rect.right(),
+            &folder,
+            Style::default().fg(palette.overlay0),
+        );
+    }
+    hits.unplaced.push((rect, target));
+}
+
+/// The single-server group at the foot of the spaces panel.
 pub(super) fn render_group(
     buffer: &mut Buffer,
     area: Rect,
+    endpoint_id: &ClientEndpointId,
     terminals: &[EndpointUnplacedTerminal],
-    selected: Option<&str>,
+    selected: Option<&UnplacedTarget>,
     config: &ClientShellConfig,
     hits: &mut ShellHitMap,
 ) {
     if area.height < 3 || terminals.is_empty() {
         return;
     }
-    let palette = &config.palette;
     let header_y = area.y + 1;
-    put_text(
-        buffer,
-        area.x,
-        header_y,
-        area.width,
-        " unassigned",
-        Style::default()
-            .fg(palette.overlay0)
-            .add_modifier(Modifier::BOLD),
-    );
+    render_header(buffer, Rect::new(area.x, header_y, area.width, 1), config);
     let rows = usize::from(area.height - 2);
     let shown = if terminals.len() > rows {
         rows.saturating_sub(1)
     } else {
         rows
     };
-    let home = std::env::var("HOME").ok();
     for (index, terminal) in terminals.iter().take(shown).enumerate() {
         let rect = Rect::new(area.x, header_y + 1 + index as u16, area.width, 1);
-        let is_selected = selected == Some(terminal.address.as_str());
-        if is_selected {
-            buffer.set_style(rect, Style::default().bg(palette.selection_bg));
-        }
-        let status = status(terminal);
-        put_text(
-            buffer,
-            rect.x.saturating_add(1),
-            rect.y,
-            rect.width.saturating_sub(1),
-            status_icon(status, config.status_indicators),
-            Style::default().fg(status_color(status, palette)),
-        );
-        let text_x = rect.x.saturating_add(3);
-        let text_width = usize::from(rect.width.saturating_sub(3));
-        let (label, folder) = row_text(terminal, home.as_deref(), text_width);
-        let label_style = if terminal.lost {
-            Style::default().fg(palette.overlay0)
-        } else {
-            Style::default().fg(palette.text)
-        };
-        let next = put_segment(buffer, text_x, rect.y, rect.right(), &label, label_style);
-        if let Some(folder) = folder {
-            put_segment(
-                buffer,
-                next.saturating_add(2),
-                rect.y,
-                rect.right(),
-                &folder,
-                Style::default().fg(palette.overlay0),
-            );
-        }
-        hits.unplaced.push((rect, terminal.address.clone()));
+        render_entry(buffer, rect, endpoint_id, terminal, selected, config, hits);
     }
     if shown < terminals.len() {
-        put_text(
+        render_more(
             buffer,
-            area.x.saturating_add(3),
-            header_y + 1 + shown as u16,
-            area.width.saturating_sub(3),
-            &format!("+{} more", terminals.len() - shown),
-            Style::default().fg(palette.overlay0),
+            Rect::new(area.x, header_y + 1 + shown as u16, area.width, 1),
+            terminals.len() - shown,
+            config,
         );
     }
 }
 
 impl ClientShellState {
-    /// The unplaced terminals keyboard navigation can reach: only where the group is drawn.
-    pub(super) fn navigable_unplaced_terminals(&self) -> Vec<String> {
-        if self.endpoints.len() != 1 || self.sidebar_collapsed || self.mobile_layout_active() {
+    /// The unplaced terminals keyboard navigation can reach on one machine, in sidebar order:
+    /// only where the group is drawn.
+    pub(super) fn navigable_unplaced_for(
+        &self,
+        endpoint: &ClientShellEndpoint,
+    ) -> Vec<UnplacedTarget> {
+        if self.sidebar_collapsed || self.mobile_layout_active() {
             return Vec::new();
         }
-        let Some(snapshot) = self.snapshot.as_deref() else {
-            return Vec::new();
+        let terminals = if self.multi_endpoint_active() {
+            machine_entries(
+                endpoint,
+                self.collapsed_endpoints.contains(&endpoint.endpoint_id),
+            )
+            .0
+        } else {
+            match self.snapshot.as_deref() {
+                Some(snapshot) if endpoint.endpoint_id == self.active_endpoint_id => {
+                    endpoint_entries(endpoint, snapshot)
+                }
+                _ => &[],
+            }
         };
-        entries(&self.endpoints, &self.active_endpoint_id, snapshot)
+        terminals
             .iter()
-            .map(|terminal| terminal.address.clone())
+            .map(|terminal| UnplacedTarget {
+                endpoint_id: endpoint.endpoint_id.clone(),
+                address: terminal.address.clone(),
+            })
             .collect()
     }
 
-    /// Asks the server to place `address` beside the focused pane, focused.
+    /// Every navigable unplaced terminal, machine by machine.
+    pub(super) fn navigable_unplaced_terminals(&self) -> Vec<UnplacedTarget> {
+        self.endpoints
+            .iter()
+            .flat_map(|endpoint| self.navigable_unplaced_for(endpoint))
+            .collect()
+    }
+
+    /// Places `target` on its machine beside that machine's focused pane, focused. A machine
+    /// that is not the active one is activated first and the placement follows.
     pub(super) fn place_unplaced_terminal(
         &mut self,
-        address: String,
+        target: UnplacedTarget,
         outcome: &mut ClientShellInput,
     ) {
+        self.navigate_unplaced = None;
+        self.mode = ClientShellMode::Terminal;
+        outcome.repaint = true;
+        if target.endpoint_id != self.active_endpoint_id {
+            if self.activate_endpoint(target.endpoint_id.clone(), outcome) {
+                self.deferred_unplaced_place = Some(target);
+            }
+            return;
+        }
+        self.deferred_unplaced_place = None;
         let pane_id = self
             .snapshot
             .as_deref()
             .and_then(|snapshot| snapshot.focused_pane_id.clone());
-        self.navigate_unplaced = None;
         self.push_endpoint_method(
             crate::api::schema::Method::TerminalPlace(crate::api::schema::TerminalPlaceParams {
-                address,
+                address: target.address,
                 pane_id,
                 tab_id: None,
                 direction: None,
@@ -194,8 +307,19 @@ impl ClientShellState {
             }),
             outcome,
         );
-        self.mode = ClientShellMode::Terminal;
-        outcome.repaint = true;
+    }
+
+    /// The placement waiting for its machine's activation, once that machine is active.
+    pub(crate) fn take_deferred_unplaced_place(&mut self) -> Vec<ClientShellAction> {
+        let Some(target) = self.deferred_unplaced_place.take() else {
+            return Vec::new();
+        };
+        if target.endpoint_id != self.active_endpoint_id {
+            return Vec::new();
+        }
+        let mut outcome = ClientShellInput::default();
+        self.place_unplaced_terminal(target, &mut outcome);
+        outcome.actions
     }
 
     pub(crate) fn set_endpoint_unplaced_terminals(
@@ -225,6 +349,35 @@ mod tests {
             status: status.map(str::to_owned),
             lost: false,
         }
+    }
+
+    #[test]
+    fn each_endpoint_projects_only_its_own_current_list() {
+        let mut endpoint = super::super::endpoints::local_endpoint();
+        let mut snapshot = super::super::tests::snapshot();
+        snapshot.boot_id = "boot-b".into();
+        endpoint.snapshot = Some(Box::new(snapshot.clone()));
+        assert!(
+            endpoint_entries(&endpoint, &snapshot).is_empty(),
+            "never sent"
+        );
+        endpoint.unplaced_terminals = Some(EndpointUnplacedTerminals {
+            boot_id: "boot-b".into(),
+            revision: 3,
+            terminals: (0..7)
+                .map(|index| terminal(&format!("j{index}"), None, None))
+                .collect(),
+        });
+        assert_eq!(endpoint_entries(&endpoint, &snapshot).len(), 7);
+        let (shown, more) = machine_entries(&endpoint, false);
+        assert_eq!((shown.len(), more), (MAX_MACHINE_ENTRIES - 1, 3));
+        assert_eq!(machine_entries(&endpoint, true).0.len(), 0, "collapsed");
+
+        let mut restarted = snapshot.clone();
+        restarted.boot_id = "boot-c".into();
+        assert!(endpoint_entries(&endpoint, &restarted).is_empty(), "stale");
+        endpoint.status = ClientEndpointStatus::Reconnecting;
+        assert_eq!(machine_entries(&endpoint, false), (&[][..], 0), "offline");
     }
 
     #[test]

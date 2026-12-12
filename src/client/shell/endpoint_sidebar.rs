@@ -92,7 +92,13 @@ pub(super) fn render_collapsed(
             );
             let mut status_badge = Rect::default();
             if !endpoint.endpoint_id.is_local() {
-                let (glyph, _, color) = endpoint_status_presentation(endpoint.status, palette);
+                let (glyph, _, color) = match super::machine_diagnostics::core_machine_signal(
+                    &endpoint.core_machine,
+                    endpoint.status,
+                ) {
+                    Some(signal) => (signal.glyph(), "", signal.color(palette)),
+                    None => endpoint_status_presentation(endpoint.status, palette),
+                };
                 let width = display_width(glyph).min(rect.width);
                 status_badge = Rect::new(rect.right().saturating_sub(width), rect.y, width, 1);
                 put_right_text(
@@ -272,6 +278,12 @@ pub(super) fn render_expanded(
             endpoint: usize,
             entry: WorkspaceEntry,
         },
+        UnplacedHeader,
+        Unplaced {
+            endpoint: usize,
+            index: usize,
+        },
+        UnplacedMore(usize),
     }
     let mut rows = Vec::new();
     for (endpoint_index, endpoint) in state.endpoints.iter().enumerate() {
@@ -291,6 +303,17 @@ pub(super) fn render_expanded(
                     }),
             );
         }
+        let (terminals, more) = super::unplaced_sidebar::machine_entries(endpoint, false);
+        if !terminals.is_empty() {
+            rows.push(Row::UnplacedHeader);
+            rows.extend((0..terminals.len()).map(|index| Row::Unplaced {
+                endpoint: endpoint_index,
+                index,
+            }));
+            if more > 0 {
+                rows.push(Row::UnplacedMore(more));
+            }
+        }
     }
     let body = Rect::new(
         workspace_area.x,
@@ -304,7 +327,10 @@ pub(super) fn render_expanded(
     let row_heights = rows
         .iter()
         .map(|row| match row {
-            Row::Endpoint(_) => 1,
+            Row::Endpoint(_)
+            | Row::UnplacedHeader
+            | Row::Unplaced { .. }
+            | Row::UnplacedMore(_) => 1,
             Row::Workspace { endpoint, entry } => {
                 let endpoint = &state.endpoints[*endpoint];
                 let collapsed_groups = collapsed_groups_for_endpoint(state, &endpoint.endpoint_id)
@@ -372,7 +398,10 @@ pub(super) fn render_expanded(
                         }
                     })
             }
-            Row::Endpoint(_) => false,
+            Row::Endpoint(_)
+            | Row::UnplacedHeader
+            | Row::Unplaced { .. }
+            | Row::UnplacedMore(_) => false,
         });
         if let Some(selected_row) = selected_row {
             *state.workspace_scroll = super::scroll::list_scroll_start_to_reveal(
@@ -507,6 +536,40 @@ pub(super) fn render_expanded(
                 y = y
                     .saturating_add(height)
                     .saturating_add(gaps.get(row_index).copied().unwrap_or(0));
+            }
+            Row::UnplacedHeader | Row::Unplaced { .. } | Row::UnplacedMore(_) => {
+                if y >= body.bottom() {
+                    break;
+                }
+                let rect = Rect::new(
+                    body.x.saturating_add(2),
+                    y,
+                    content_width.saturating_sub(2),
+                    1,
+                );
+                match row {
+                    Row::Unplaced { endpoint, index } => {
+                        let endpoint = &state.endpoints[*endpoint];
+                        let (terminals, _) =
+                            super::unplaced_sidebar::machine_entries(endpoint, false);
+                        if let Some(terminal) = terminals.get(*index) {
+                            super::unplaced_sidebar::render_entry(
+                                buffer,
+                                rect,
+                                &endpoint.endpoint_id,
+                                terminal,
+                                state.selected_unplaced,
+                                config,
+                                hits,
+                            );
+                        }
+                    }
+                    Row::UnplacedMore(count) => {
+                        super::unplaced_sidebar::render_more(buffer, rect, *count, config);
+                    }
+                    _ => super::unplaced_sidebar::render_header(buffer, rect, config),
+                }
+                y = y.saturating_add(1);
             }
         }
     }

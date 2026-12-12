@@ -259,6 +259,7 @@ mod input_conformance;
 mod input_domain;
 mod keybindings_settings;
 mod link_hover;
+mod machine_rows;
 mod mobile;
 mod mouse_selection;
 mod popup_focus_projection;
